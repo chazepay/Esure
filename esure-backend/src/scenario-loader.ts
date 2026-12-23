@@ -93,12 +93,13 @@ export function deriveCategories(definition: Pick<ScenarioDefinition, "steps" | 
     else if (step.type === "manageSellOffer") categories.add("offer");
     else if (step.type === "pathPaymentStrictReceive" || step.type === "pathPaymentStrictSend") categories.add("path-payment");
     else if (step.type === "setIssuerFlags" || step.type === "setTrustlineAuthorization" || step.type === "clawback") categories.add("issuer-controls");
+    else if (step.type === "beginSponsoring" || step.type === "endSponsoring") categories.add("sponsorship");
   }
   for (const assertion of definition.assertions) {
     if (assertion.type === "stepFailedWith") categories.add("failure-assertion");
   }
   // Return in a fixed order so the array is stable across calls.
-  const order: ScenarioCategory[] = ["payment", "trust", "offer", "path-payment", "issuer-controls", "failure-assertion"];
+  const order: ScenarioCategory[] = ["payment", "trust", "offer", "path-payment", "issuer-controls", "failure-assertion", "sponsorship"];
   return order.filter((c) => categories.has(c));
 }
 

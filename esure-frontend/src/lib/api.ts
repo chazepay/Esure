@@ -4,6 +4,10 @@ export interface ScenarioSummary {
   name: string;
   description: string;
   contentHash: string;
+  publishedAt?: string;
+  updatedAt?: string;
+  versionCount?: number;
+  tags?: string[];
 }
 
 export interface ScenarioVersionSummary {
@@ -18,6 +22,19 @@ export interface ScenarioVersionHistory {
   nextCursor?: number;
 }
 
+export interface ScenarioPreviewEntry {
+  id?: string;
+  type: string;
+  [key: string]: string | string[] | undefined;
+}
+
+export interface ScenarioPreview {
+  id: string;
+  version: number;
+  steps: ScenarioPreviewEntry[];
+  assertions: ScenarioPreviewEntry[];
+}
+
 export type RunStatus = "requested" | "validating" | "running" | "passed" | "failed";
 
 export interface StepResult {
@@ -26,6 +43,8 @@ export interface StepResult {
   status: "passed" | "failed";
   transactionHash?: string;
   ledger?: number;
+  timestamp?: string;
+  durationMs?: number;
   stellarTransactionCode?: string;
   stellarOperationCodes?: string[];
   message: string;
@@ -34,9 +53,20 @@ export interface StepResult {
 export interface AssertionResult {
   type: string;
   status: "passed" | "failed";
+  account?: string;
+  asset?: string;
+  step?: string;
   expected: JsonValue;
   actual: JsonValue;
   message: string;
+  subject?: {
+    account?: string;
+    asset?: string;
+    step?: string;
+  };
+  account?: string;
+  asset?: string;
+  step?: string;
 }
 
 export interface RunReport {
@@ -49,8 +79,7 @@ export interface RunReport {
   status: RunStatus;
   createdAt: string;
   completedAt?: string;
-  /** Untrusted optional hint; malformed values must not invalidate a report. */
-  expiresAt?: unknown;
+  feeCharged?: string | null;
   steps: StepResult[];
   assertions: AssertionResult[];
   summary: {
@@ -72,6 +101,84 @@ export interface RunReport {
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
+export interface AssertionComparison {
+  statusChanged: boolean;
+  expectedChanged: boolean;
+  actualChanged: boolean;
+  changed: boolean;
+}
+
+export function deterministicJsonString(value: JsonValue): string {
+  if (value === null) return "null";
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) return `[${value.map(deterministicJsonString).join(",")}]`;
+  return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${deterministicJsonString(value[key]!)}`).join(",")}}`;
+}
+
+export function jsonValuesEqual(left: JsonValue, right: JsonValue): boolean {
+  return deterministicJsonString(left) === deterministicJsonString(right);
+}
+
+export function compareAssertionEvidence(
+  previous: AssertionResult | undefined,
+  current: AssertionResult,
+): AssertionComparison {
+  if (!previous) {
+    return { statusChanged: false, expectedChanged: false, actualChanged: false, changed: false };
+  }
+  const statusChanged = previous.status !== current.status;
+  const expectedChanged = !jsonValuesEqual(previous.expected, current.expected);
+  const actualChanged = !jsonValuesEqual(previous.actual, current.actual);
+  return { statusChanged, expectedChanged, actualChanged, changed: statusChanged || expectedChanged || actualChanged };
+}
+
+const validatedSubjectRef = /^[a-z][a-z0-9-]{0,63}$/;
+
+export function assertionSubjectKey(assertion: AssertionResult): string | undefined {
+  const subject = assertion.subject;
+  const refs = {
+    account: assertion.account ?? subject?.account,
+    asset: assertion.asset ?? subject?.asset,
+    step: assertion.step ?? subject?.step,
+  };
+  const parts = (["account", "asset", "step"] as const)
+    .filter((key) => {
+      const value = refs[key];
+      return typeof value === "string" && validatedSubjectRef.test(value);
+    })
+    .map((key) => `${key}=${refs[key]}`);
+  return parts.length ? parts.join("|") : undefined;
+}
+
+export function findMatchingAssertion(
+  previousAssertions: AssertionResult[] | undefined,
+  currentAssertion: AssertionResult,
+  currentIndex: number,
+  currentAssertions?: AssertionResult[],
+): AssertionResult | undefined {
+  if (!previousAssertions) return undefined;
+
+  const key = assertionSubjectKey(currentAssertion);
+  if (key) {
+    return previousAssertions.find((candidate) =>
+      candidate.type === currentAssertion.type && assertionSubjectKey(candidate) === key
+    );
+  }
+
+  const currentOccurrenceSource = currentAssertions ?? previousAssertions;
+  const occurrence = currentOccurrenceSource
+    .slice(0, currentIndex)
+    .filter((candidate) => candidate.type === currentAssertion.type)
+    .length;
+  return previousAssertions
+    .filter((candidate) => candidate.type === currentAssertion.type)[occurrence];
+}
+
+interface ApiErrorBody {
+  error?: { code?: string; message?: string };
+}
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -87,12 +194,12 @@ export async function listScenarios(signal?: AbortSignal): Promise<ScenarioSumma
   return data.items;
 }
 
-export function startRun(scenarioId: string, scenarioVersion: number, idempotencyKey?: string): Promise<RunReport> {
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  if (idempotencyKey) {
-    headers["idempotency-key"] = idempotencyKey;
-  }
-  return request("/api/backend/api/v1/runs", {
+export function getScenario(scenarioId: string, signal?: AbortSignal): Promise<ScenarioPreview> {
+  return request<ScenarioPreview>(`/api/backend/api/v1/scenarios/${encodeURIComponent(scenarioId)}`, { signal });
+}
+
+export function startRun(scenarioId: string): Promise<RunReport> {
+  return request<RunReport>("/api/backend/api/v1/runs", {
     method: "POST",
     headers,
     body: JSON.stringify({ scenarioId, scenarioVersion, inputs: {} }),
@@ -159,7 +266,10 @@ function isScenarioSummary(value: unknown): value is ScenarioSummary {
     && value.version > 0
     && isString(value.name)
     && isString(value.description)
-    && isString(value.contentHash);
+    && isString(value.contentHash)
+    && (value.publishedAt === undefined || isString(value.publishedAt))
+    && (value.updatedAt === undefined || isString(value.updatedAt))
+    && (value.versionCount === undefined || isNonNegativeInteger(value.versionCount));
 }
 
 function isScenarioList(value: unknown): value is { items: ScenarioSummary[] } {
@@ -397,107 +507,32 @@ export function compareReports(a: RunReport, b: RunReport): ReportComparison {
     }
   }
 
-  // Assertion comparison using documented stable occurrence keys: `${type}#${index}`
-  // index is occurrence count of this assertion type in the report.
-  // The type is stored alongside the key (rather than re-derived via split("#"))
-  // so assertion types containing "#" cannot corrupt the reported type.
-  function getAssertionReferenceKey(assertion: AssertionResult): string | null {
-    return typeof assertion.type === "string" && assertion.type.length > 0
-      ? assertion.type
-      : null;
-  }
-
-  function getAssertionKeyMap(assertions: AssertionResult[]) {
+  // Assertion comparison keyed by subject reference when present, falling back
+  // to stable occurrence keys (`${type}#${occurrence}`). The type is stored
+  // alongside the key so assertion types containing "#" cannot corrupt it.
+  function buildAssertionKeyMap(assertions: AssertionResult[]) {
     const keyMap = new Map<string, { type: string; assertion: AssertionResult }>();
     const refMap = new Map<string, AssertionResult[]>();
     const counts = new Map<string, number>();
 
     for (const assertion of assertions) {
-      const refKey = getAssertionReferenceKey(assertion);
-      if (refKey) {
-        if (!refMap.has(refKey)) refMap.set(refKey, []);
-        refMap.get(refKey)!.push(assertion);
-      }
-
       const count = counts.get(assertion.type) ?? 0;
       counts.set(assertion.type, count + 1);
-      const key = `${assertion.type}#${count}`;
+      const key = assertion.subjectRef ?? `${assertion.type}#${count}`;
       keyMap.set(key, { type: assertion.type, assertion });
     }
 
-    return { keyMap, refMap };
+    return keyMap;
   }
 
-  const { keyMap: assertMapA, refMap: refMapA } = getAssertionKeyMap(a.assertions);
-  const { keyMap: assertMapB, refMap: refMapB } = getAssertionKeyMap(b.assertions);
-
-  const matchedRefs = new Set<string>();
+  const assertMapA = buildAssertionKeyMap(a.assertions);
+  const assertMapB = buildAssertionKeyMap(b.assertions);
 
   const assertionComparisons: AssertionComparison[] = [];
   let assertionsAdded = 0;
   let assertionsRemoved = 0;
   let assertionsChanged = 0;
   let assertionsUnchanged = 0;
-
-  for (const refKey of refMapA.keys()) {
-    const assertsA = refMapA.get(refKey) || [];
-    const assertsB = refMapB.get(refKey) || [];
-    matchedRefs.add(refKey);
-
-    for (let i = 0; i < Math.max(assertsA.length, assertsB.length); i++) {
-      const assertA = assertsA[i];
-      const assertB = assertsB[i];
-      const type = assertA?.type || assertB?.type || "";
-
-      if (assertA && assertB) {
-        const statusChange = assertA.status === assertB.status ? "unchanged" : "changed";
-        const evidenceChanged = JSON.stringify(canonicalJson(assertA)) !== JSON.stringify(canonicalJson(assertB));
-
-        if (statusChange === "unchanged" && !evidenceChanged) assertionsUnchanged++;
-        else assertionsChanged++;
-
-        assertionComparisons.push({
-          key: refKey,
-          type,
-          statusA: assertA.status,
-          statusB: assertB.status,
-          statusChange: statusChange === "unchanged" && evidenceChanged ? "changed" : statusChange,
-          evidenceChanged: evidenceChanged && statusChange === "unchanged",
-        });
-      } else if (assertA && !assertB) {
-        assertionsRemoved++;
-        assertionComparisons.push({
-          key: refKey,
-          type,
-          statusA: assertA.status,
-          statusChange: "removed",
-        });
-      } else if (!assertA && assertB) {
-        assertionsAdded++;
-        assertionComparisons.push({
-          key: refKey,
-          type,
-          statusB: assertB.status,
-          statusChange: "added",
-        });
-      }
-    }
-  }
-
-  for (const refKey of refMapB.keys()) {
-    if (matchedRefs.has(refKey)) continue;
-    const assertsB = refMapB.get(refKey) || [];
-
-    for (const assertB of assertsB) {
-      assertionsAdded++;
-      assertionComparisons.push({
-        key: refKey,
-        type: assertB.type,
-        statusB: assertB.status,
-        statusChange: "added",
-      });
-    }
-  }
 
   const allAssertKeys = new Set<string>([
     ...assertMapA.keys(),
@@ -512,15 +547,24 @@ export function compareReports(a: RunReport, b: RunReport): ReportComparison {
     const type = (entryB ?? entryA)!.type;
 
     if (assertA && assertB) {
-      const change = assertA.status === assertB.status ? "unchanged" : "changed";
-      if (change === "unchanged") assertionsUnchanged++;
-      else assertionsChanged++;
+      const statusChange = assertA.status === assertB.status ? "unchanged" : "changed";
+      const evidenceChanged =
+        canonicalJson(assertA.expected) !== canonicalJson(assertB.expected)
+        || canonicalJson(assertA.actual) !== canonicalJson(assertB.actual);
+
+      if (statusChange === "unchanged" && !evidenceChanged) {
+        assertionsUnchanged++;
+      } else {
+        assertionsChanged++;
+      }
+
       assertionComparisons.push({
         key,
         type,
         statusA: assertA.status,
         statusB: assertB.status,
-        statusChange: change,
+        statusChange: statusChange === "unchanged" && evidenceChanged ? "changed" : statusChange,
+        evidenceChanged: evidenceChanged && statusChange === "unchanged",
       });
     } else if (assertA && !assertB) {
       assertionsRemoved++;
@@ -642,10 +686,103 @@ export interface ScenarioDetail {
   contentHash: string;
   network: "testnet";
   schemaVersion: number;
-  accounts: { id: string; label?: string }[];
-  assets: { id: string; type: string; code?: string; issuer?: string }[];
+  accounts: { id: string; generate: true; fund: boolean }[];
+  assets: ({ id: string; type: "native" } | { id: string; type: "issued"; code: string; issuer: string })[];
   steps: { id: string; type: string; [key: string]: unknown }[];
   assertions: { type: string; [key: string]: unknown }[];
+}
+
+export interface AuthorableScenarioDefinition {
+  schemaVersion: 1;
+  id: string;
+  version: number;
+  name: string;
+  description: string;
+  network: "testnet";
+  accounts: ScenarioDetail["accounts"];
+  assets: ScenarioDetail["assets"];
+  steps: ScenarioDetail["steps"];
+  assertions: ScenarioDetail["assertions"];
+}
+
+export function createAuthorableScenario(detail: ScenarioDetail): AuthorableScenarioDefinition {
+  if (detail.network !== "testnet" || detail.schemaVersion !== 1) {
+    throw new Error("Only Testnet schema version 1 scenarios can be exported.");
+  }
+  return {
+    schemaVersion: 1,
+    id: detail.id,
+    version: detail.version,
+    name: detail.name,
+    description: detail.description,
+    network: "testnet",
+    accounts: detail.accounts,
+    assets: detail.assets,
+    steps: detail.steps,
+    assertions: detail.assertions,
+  };
+}
+
+export function getScenarioJsonFilename(id: string, version: number): string {
+  if (!/^[a-z0-9-]+$/.test(id) || !Number.isSafeInteger(version) || version < 1) {
+    throw new Error("A valid scenario ID and version are required for the export filename.");
+  }
+  return `${id}-v${version}.json`;
+}
+
+export const MAX_BULK_EXPORT_SCENARIOS = 20;
+
+export interface ScenarioBundle {
+  format: "esure-scenario-bundle";
+  formatVersion: 1;
+  network: "testnet";
+  scenarios: {
+    id: string;
+    version: number;
+    contentHash: string;
+    definition: {
+      schemaVersion: number;
+      name: string;
+      description: string;
+      network: "testnet";
+      accounts: ScenarioDetail["accounts"];
+      assets: ScenarioDetail["assets"];
+      steps: ScenarioDetail["steps"];
+      assertions: ScenarioDetail["assertions"];
+    };
+  }[];
+}
+
+export function createScenarioBundle(scenarios: ScenarioDetail[]): ScenarioBundle {
+  if (scenarios.length === 0 || scenarios.length > MAX_BULK_EXPORT_SCENARIOS) {
+    throw new Error(`Select between 1 and ${MAX_BULK_EXPORT_SCENARIOS} scenarios to export.`);
+  }
+  if (new Set(scenarios.map((scenario) => scenario.id)).size !== scenarios.length) {
+    throw new Error("A scenario can only be included once in an export.");
+  }
+
+  return {
+    format: "esure-scenario-bundle",
+    formatVersion: 1,
+    network: "testnet",
+    scenarios: [...scenarios]
+      .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : a.version - b.version)
+      .map((scenario) => ({
+        id: scenario.id,
+        version: scenario.version,
+        contentHash: scenario.contentHash,
+        definition: {
+          schemaVersion: scenario.schemaVersion,
+          name: scenario.name,
+          description: scenario.description,
+          network: scenario.network,
+          accounts: scenario.accounts,
+          assets: scenario.assets,
+          steps: scenario.steps,
+          assertions: scenario.assertions,
+        },
+      })),
+  };
 }
 
 function isScenarioDetail(value: unknown): value is ScenarioDetail {
@@ -657,14 +794,40 @@ function isScenarioDetail(value: unknown): value is ScenarioDetail {
     && isString(value.description)
     && isString(value.contentHash)
     && value.network === "testnet"
+    && isNonNegativeInteger(value.schemaVersion)
+    && value.schemaVersion > 0
     && Array.isArray(value.accounts)
+    && value.accounts.every((account) => isRecord(account)
+      && isString(account.id)
+      && account.generate === true
+      && typeof account.fund === "boolean")
     && Array.isArray(value.assets)
+    && value.assets.every((asset) => isRecord(asset)
+      && isString(asset.id)
+      && (asset.type === "native"
+        || (asset.type === "issued" && isString(asset.code) && isString(asset.issuer))))
     && Array.isArray(value.steps)
-    && Array.isArray(value.assertions);
+    && value.steps.every((step) => isRecord(step) && isString(step.id) && isString(step.type))
+    && Array.isArray(value.assertions)
+    && value.assertions.every((assertion) => isRecord(assertion) && isString(assertion.type));
 }
 
 export function getScenario(scenarioId: string, signal?: AbortSignal): Promise<ScenarioDetail> {
   return request(`/api/backend/api/v1/scenarios/${encodeURIComponent(scenarioId)}`, { signal }, isScenarioDetail);
+}
+
+export function getScenarioVersions(scenarioId: string, limit: number, cursor: number | undefined, signal?: AbortSignal): Promise<ScenarioVersionHistory> {
+  const url = `/api/backend/api/v1/scenarios/${encodeURIComponent(scenarioId)}/versions?limit=${limit}${cursor !== undefined ? `&cursor=${cursor}` : ""}`;
+  return request(url, { signal }, (data): data is ScenarioVersionHistory => {
+    if (!isRecord(data)) return false;
+    if (!Array.isArray(data.items)) return false;
+    return data.nextCursor === undefined || typeof data.nextCursor === "number";
+  });
+}
+
+export function getScenarioVersion(scenarioId: string, version: number, signal?: AbortSignal): Promise<ScenarioDetail> {
+  const url = `/api/backend/api/v1/scenarios/${encodeURIComponent(scenarioId)}/versions/${encodeURIComponent(String(version))}`;
+  return request(url, { signal }, isScenarioDetail);
 }
 
 export async function downloadScenarioDefinition(scenarioId: string, version: number, signal?: AbortSignal): Promise<string> {

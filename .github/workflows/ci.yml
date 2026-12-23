@@ -17,6 +17,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  release-tooling:
+    name: Release archive checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm run test:release-archive
+
   backend:
     name: Backend checks (Node ${{ matrix.node-version }})
     runs-on: ubuntu-latest
@@ -33,6 +44,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
+          cache: npm
+          cache-dependency-path: esure-cli/package-lock.json
           cache: npm
           cache-dependency-path: esure-backend/package-lock.json
       - run: npm ci --no-workspaces
@@ -57,6 +70,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: esure-cli/package-lock.json
           cache: npm
           cache-dependency-path: esure-frontend/package-lock.json
       - run: npm ci --no-workspaces
@@ -86,6 +101,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
+          cache: npm
+          cache-dependency-path: esure-cli/package-lock.json
       - name: Install backend dependencies
         working-directory: esure-backend
         run: npm ci --no-workspaces

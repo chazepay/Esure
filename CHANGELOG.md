@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Scenario schema v1 offer replacement: `manageSellOffer` steps accept `replaceOfferStep` to reuse an earlier step's resting offer ID on the same account and asset pair, so an update replaces the offer instead of creating a duplicate resting offer.
+- New assertions `offerMatches(step, amount, price)` and `offerCountEquals(account, count)` reading resting offers from Horizon.
+- New bundled Testnet scenario `offer-replacement` covering offer creation, replacement amount/price, and absence of duplicate resting offers.
+
 ### Fixed
 
 - Frontend: favorites read from `localStorage` are validated — only an array of backend-valid scenario IDs (1–64 chars of `[a-z0-9-]`, at most 200) is accepted; other entries are dropped and duplicates removed (#188).

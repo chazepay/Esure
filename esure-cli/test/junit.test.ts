@@ -4,12 +4,38 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { escapeXml, generateJunitXml } from "../src/cli.js";
+import { escapeXml, filterXml10, generateJunitXml, renderJunitCase, sanitizeJunitDiagnostic } from "../src/cli.js";
 
 const execFileAsync = promisify(execFile);
 const cliPath = resolve(__dirname, "../dist/cli.js");
 
 describe("JUnit XML export (#60)", () => {
+  describe("opt-in bounded diagnostics (#528)", () => {
+    it("omits diagnostic detail by default and includes sanitized details only when enabled", () => {
+      const detail = `Horizon error seed=S${"A".repeat(55)} API_KEY=private-value timeout`;
+      const testCase = { classname: "run", name: "payment", type: "payment", status: "failed" as const, message: "Payment failed", diagnostic: detail };
+      expect(renderJunitCase(testCase)).not.toContain("timeout");
+      const captured = renderJunitCase(testCase, true);
+      expect(captured).toContain("timeout");
+      expect(captured).not.toContain(`S${"A".repeat(55)}`);
+      expect(captured).not.toContain("private-value");
+      expect(captured).toContain("[REDACTED]");
+    });
+
+    it("truncates on a UTF-8 byte boundary within the configured limit", () => {
+      const diagnostic = sanitizeJunitDiagnostic("é🙂".repeat(5_000), 128);
+      expect(new TextEncoder().encode(diagnostic).byteLength).toBeLessThanOrEqual(128);
+      expect(diagnostic).toContain("[truncated]");
+    });
+
+    it("redacts secret-like labels and never reads environment values", () => {
+      const diagnostic = sanitizeJunitDiagnostic("seed: abc123 authorization=Bearer-secret; normal detail");
+      expect(diagnostic).not.toContain("abc123");
+      expect(diagnostic).not.toContain("Bearer-secret");
+      expect(diagnostic).toContain("normal detail");
+    });
+  });
+
   describe("Unit tests for XML generation", () => {
     it("escapes special characters correctly in names and messages", () => {
       const unsafe = `Text with & and <tag> and "quotes" and 'apostrophes'`;
@@ -17,6 +43,28 @@ describe("JUnit XML export (#60)", () => {
       expect(escaped).toBe(
         "Text with &amp; and &lt;tag&gt; and &quot;quotes&quot; and &apos;apostrophes&apos;",
       );
+    });
+
+    it("filters forbidden XML 1.0 controls at boundary code points and preserves valid Unicode", () => {
+      const input = `A\u0000\u0008\u0009\u000A\u000B\u000C\u000D\u000E\u001Fé\uFFFE\uFFFF𐀀Z`;
+      const filtered = filterXml10(input);
+      expect(filtered).toBe("A\t\n\ré𐀀Z");
+      expect(escapeXml(input)).not.toMatch(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/);
+    });
+
+    it("includes the scenario content hash as an escaped, deterministically ordered property", () => {
+      const xml = generateJunitXml([{
+        scenarioId: "hash<&",
+        contentHash: "sha256:<&>",
+        execution: {
+          scenarioId: "hash<&",
+          scenarioVersion: 1,
+          steps: [],
+          assertions: [],
+        },
+      }]);
+      expect(xml).toContain('<properties>\n      <property name="contentHash" value="sha256:&lt;&amp;&gt;"/>\n    </properties>');
+      expect(xml.indexOf('<properties>')).toBeLessThan(xml.indexOf('<testcase'));
     });
 
     it("generates valid XML for passing scenario steps and assertions", () => {

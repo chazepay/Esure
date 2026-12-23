@@ -27,6 +27,8 @@
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "jsdom": "^30.0.1",
+    "strip-literal": "^3.1.0",
+    "tinyspy": "^4.0.6",
     "typescript": "^7.0.2",
     "undici": "^8.10.2",
     "vite": "^6.4.3",

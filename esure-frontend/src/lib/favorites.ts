@@ -1,30 +1,25 @@
-export const FAVORITES_STORAGE_KEY = "esure:favorites:v1";
-const MAX_FAVORITES = 100;
-const MAX_STORED_FAVORITES_LENGTH = 8_192;
-const SCENARIO_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
+export const MAX_FAVORITES = 100;
+const MAX_FAVORITE_CANDIDATES = 1000;
 
-function validFavorites(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return [...new Set(value.filter(
-    (id): id is string => typeof id === "string" && SCENARIO_ID_PATTERN.test(id),
-  ))].slice(0, MAX_FAVORITES);
-}
+const scenarioIdPattern = /^[a-z][a-z0-9-]{0,63}$/;
 
-export function readFavorites(): string[] {
+export function parseFavoriteIds(stored: string | null): Set<string> {
+  if (!stored) return new Set();
+
+  let parsed: unknown;
   try {
-    const stored = window.localStorage.getItem(FAVORITES_STORAGE_KEY);
-    if (!stored || stored.length > MAX_STORED_FAVORITES_LENGTH) return [];
-    const parsed: unknown = JSON.parse(stored);
-    return validFavorites(parsed);
+    parsed = JSON.parse(stored);
   } catch {
-    return [];
+    return new Set();
   }
-}
+  if (!Array.isArray(parsed)) return new Set();
 
-export function writeFavorites(favorites: string[]): void {
-  try {
-    window.localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(validFavorites(favorites)));
-  } catch {
-    // Favorites remain available for the current page session.
+  const favorites = new Set<string>();
+  for (const candidate of parsed.slice(0, MAX_FAVORITE_CANDIDATES)) {
+    if (typeof candidate === "string" && scenarioIdPattern.test(candidate)) {
+      favorites.add(candidate);
+      if (favorites.size === MAX_FAVORITES) break;
+    }
   }
+  return favorites;
 }

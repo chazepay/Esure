@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 export type AppInstance = FastifyInstance & { runs: RunService };
 
@@ -19,7 +20,7 @@ export async function closeAfterDrain(app: { close: () => Promise<void>; runs: P
 }
 import type { AppConfig } from "./config.js";
 import type { LedgerGateway, RunReport, ValidatedScenario } from "./domain.js";
-import { RunCapacityError, RunDrainingError } from "./errors.js";
+import { isRetrySafeRunStartError, RunCapacityError, RunDrainingError } from "./errors.js";
 import { DatabaseUnavailableError } from "./database.js";
 import { openApiDocument } from "./openapi.js";
 import { FixedWindowRateLimiter } from "./rate-limiter.js";
@@ -34,7 +35,7 @@ import { PersistenceCoordinator } from "./persistence.js";
 import { ScenarioIntegrityError } from "./published-scenarios.js";
 import { IdempotencyStore } from "./idempotency-store.js";
 
-interface BuildAppOptions { config: AppConfig; ledger?: LedgerGateway; logger?: boolean | { level: string }; runLogger?: RunLifecycleLogger; clock?: () => number; }
+interface BuildAppOptions { config: AppConfig; ledger?: LedgerGateway; logger?: boolean | { level: string }; runLogger?: RunLifecycleLogger; clock?: () => number; monotonicClock?: () => number; }
 
 const runBodySchema = {
   type: "object", additionalProperties: false, required: ["scenarioId"],
@@ -54,7 +55,7 @@ const scenarioIdParamsSchema = {
 
 /**
  * Params schema for run routes that accept a runId path parameter.
- * Validates UUID v4 format before hitting the store, returning a stable 400
+ * Validates UUID syntax before hitting the store, returning a stable 400
  * instead of letting PostgreSQL reject the value mid-query. Issue #220.
  */
 const runIdParamsSchema = {
@@ -66,7 +67,7 @@ const runIdParamsSchema = {
       type: "string",
       minLength: 36,
       maxLength: 36,
-      pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      pattern: "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
     },
   },
 } as const;
@@ -86,7 +87,7 @@ const historyQuerySchema = {
   additionalProperties: false,
   properties: {
     limit: { type: "string", minLength: 1, maxLength: 3, pattern: "^[0-9]+$" },
-    cursor: { type: "string", minLength: 1, maxLength: 10, pattern: "^[0-9]+$" },
+    cursor: { type: "string", minLength: 1, maxLength: 10, pattern: "^[1-9][0-9]*$" },
   },
 } as const;
 
@@ -101,6 +102,7 @@ const IDEMPOTENCY_KEY_MAX_LENGTH = 128;
 
 export function buildApp(options: BuildAppOptions): AppInstance {
   const clock = options.clock ?? Date.now;
+  const monotonicClock = options.monotonicClock ?? (() => performance.now());
   const app = Fastify({ logger: options.logger ?? false, bodyLimit: options.config.bodyLimitBytes, ajv: { customOptions: { removeAdditional: false } } });
   app.addContentTypeParser(["application/yaml", "application/x-yaml", "text/yaml"], { parseAs: "string" }, (_request, body, done) => done(null, body));
   // Issue #77: fastify's default text/plain parser would otherwise accept
@@ -114,13 +116,15 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   const persistence = new PersistenceCoordinator(options.config, registry);
   app.addHook("onReady", async () => persistence.initialize());
   app.addHook("onClose", async () => persistence.close());
-  const limiter = new FixedWindowRateLimiter(options.config.rateLimitWindowMs);
+  const limiter = new FixedWindowRateLimiter(options.config.rateLimitWindowMs, 10_000, monotonicClock);
 
   // Idempotency store shared across both run-creation endpoints (issue #72).
   // RunService.start returns Promise<RunReport>, so T = RunReport.
   const idempotency = new IdempotencyStore<RunReport>(
     options.config.idempotencyMaxEntries,
     options.config.idempotencyRetentionMs,
+    clock,
+    isRetrySafeRunStartError,
   );
 
   app.addHook("onRequest", async (request, reply) => {
@@ -159,6 +163,11 @@ export function buildApp(options: BuildAppOptions): AppInstance {
         "# TYPE esure_terminal_runs_total counter",
         `esure_terminal_runs_total{outcome="passed"} ${metrics.terminalRuns.passed}`,
         `esure_terminal_runs_total{outcome="failed"} ${metrics.terminalRuns.failed}`,
+        "# HELP esure_run_failure_categories_total Failed runs by safe error code (issue #423).",
+        "# TYPE esure_run_failure_categories_total counter",
+        ...Object.entries(metrics.failureCategories).map(
+          ([code, count]) => `esure_run_failure_categories_total{code="${code}"} ${count}`
+        ),
         "# HELP esure_rejected_run_starts_total Rejected starts by fixed reason.",
         "# TYPE esure_rejected_run_starts_total counter",
         `esure_rejected_run_starts_total{reason="capacity"} ${metrics.rejectedStarts.capacity}`,
@@ -189,6 +198,12 @@ export function buildApp(options: BuildAppOptions): AppInstance {
           "# HELP esure_db_pool_waiting Requests waiting for a pool client.",
           "# TYPE esure_db_pool_waiting gauge",
           `esure_db_pool_waiting ${pool.waitingCount}`,
+          "# HELP esure_db_pool_max Configured maximum pool clients.",
+          "# TYPE esure_db_pool_max gauge",
+          `esure_db_pool_max ${pool.maxCount}`,
+          "# HELP esure_db_pool_saturated Pool saturation state (1 saturated, 0 recovered).",
+          "# TYPE esure_db_pool_saturated gauge",
+          `esure_db_pool_saturated ${pool.saturated ? 1 : 0}`,
           "# HELP esure_db_pool_errors_total Pool idle-error events (sanitized count only).",
           "# TYPE esure_db_pool_errors_total counter",
           `esure_db_pool_errors_total ${pool.poolErrorCount}`,
@@ -204,8 +219,22 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   app.get("/ready", async (_request, reply) => {
     if (runs.draining) return reply.code(503).send({ status: "unavailable", network: "testnet", reason: "draining" });
     const ready = await persistence.check();
-    if (!ready) return reply.code(503).send({ status: "unavailable", network: "testnet", database: "unavailable" });
-    return { status: "ready", network: "testnet", database: persistence.state === "disabled" ? "disabled" : "ready" };
+    if (!ready) {
+      const pool = persistence.database?.poolHealth();
+      return reply.code(503).send({
+        status: "unavailable",
+        network: "testnet",
+        database: "unavailable",
+        ...(pool ? { pool: { totalCount: pool.totalCount, idleCount: pool.idleCount, waitingCount: pool.waitingCount, maxCount: pool.maxCount, saturated: pool.saturated } } : {}),
+      });
+    }
+    const pool = persistence.database?.poolHealth();
+    return {
+      status: "ready",
+      network: "testnet",
+      database: persistence.state === "disabled" ? "disabled" : "ready",
+      ...(pool ? { pool: { totalCount: pool.totalCount, idleCount: pool.idleCount, waitingCount: pool.waitingCount, maxCount: pool.maxCount, saturated: pool.saturated } } : {}),
+    };
   });
   app.get("/openapi.json", async () => openApiDocument());
 
@@ -326,16 +355,9 @@ export function buildApp(options: BuildAppOptions): AppInstance {
       if (outcome.status === "capacity") {
         return reply.code(503).send(apiError("IDEMPOTENCY_CAPACITY", "The idempotency store is at capacity. Retry without an Idempotency-Key or try again later.", request.id));
       }
-      // Both "created" and "existing" return the settled result of the original
-      // promise, which may be from a concurrent or prior request.
-      // Release the key on pre-admission failures (issue #215) so a subsequent
-      // request with the same key can succeed without being treated as a duplicate.
-      try {
-        return reply.code(202).send(await outcome.entry.result);
-      } catch (err) {
-        if (err instanceof RunCapacityError) idempotency.release(idempotencyKey);
-        throw err;
-      }
+      // Both "created" and "existing" return the original promise. The store
+      // releases only known pre-admission failures so same-key retries can start.
+      return reply.code(202).send(await outcome.entry.result);
     }
 
     return reply.code(202).send(await runs.start(scenario, request.id));
@@ -357,12 +379,7 @@ export function buildApp(options: BuildAppOptions): AppInstance {
       if (outcome.status === "capacity") {
         return reply.code(503).send(apiError("IDEMPOTENCY_CAPACITY", "The idempotency store is at capacity. Retry without an Idempotency-Key or try again later.", request.id));
       }
-      try {
-        return reply.code(202).send(await outcome.entry.result);
-      } catch (err) {
-        if (err instanceof RunCapacityError) idempotency.release(idempotencyKey);
-        throw err;
-      }
+      return reply.code(202).send(await outcome.entry.result);
     }
 
     return reply.code(202).send(await runs.start(scenario, request.id));
@@ -494,8 +511,10 @@ function requestFingerprint(body: unknown): string {
  * to the same INVALID_REQUEST envelope used for shape failures.
  */
 function parseBoundedInt(value: string, minimum: number, maximum: number): number | undefined {
+  if (!/^[1-9][0-9]*$/.test(value)) return undefined;
+  if (value.length > 16) return undefined;
   const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed < minimum || parsed > maximum) return undefined;
+  if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum) return undefined;
   return parsed;
 }
 

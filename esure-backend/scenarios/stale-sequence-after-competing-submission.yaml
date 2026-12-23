@@ -1,0 +1,18 @@
+schemaVersion: 1
+id: stale-sequence-after-competing-submission
+version: 1
+name: Stale sequence after competing submission
+description: Two controlled payments use the same source sequence; the first is confirmed and the competing stale submission is safely reported as tx_bad_seq without a second ledger operation.
+network: testnet
+accounts:
+  - { id: sender, generate: true, fund: true }
+  - { id: recipient, generate: true, fund: true }
+assets:
+  - { id: xlm, type: native }
+steps:
+  - { id: first-payment, type: payment, from: sender, to: recipient, asset: xlm, amount: "1" }
+  - { id: stale-payment, type: payment, from: sender, to: recipient, asset: xlm, amount: "1" }
+assertions:
+  - { type: stepSucceeded, step: first-payment }
+  - { type: stepFailedWith, step: stale-payment, transactionCode: tx_bad_seq, operationCodes: [] }
+  - { type: transactionConfirmed, step: first-payment }

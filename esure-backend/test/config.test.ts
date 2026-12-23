@@ -63,6 +63,10 @@ describe("loadConfig", () => {
   it("accepts explicit idempotency overrides within their bounds", () => {
     expect(loadConfig({ IDEMPOTENCY_MAX_ENTRIES: "500" }).idempotencyMaxEntries).toBe(500);
     expect(loadConfig({ IDEMPOTENCY_RETENTION_MS: "3600000" }).idempotencyRetentionMs).toBe(3_600_000);
+    expect(loadConfig({ IDEMPOTENCY_MAX_ENTRIES: "1" }).idempotencyMaxEntries).toBe(1);
+    expect(loadConfig({ IDEMPOTENCY_MAX_ENTRIES: "100000" }).idempotencyMaxEntries).toBe(100_000);
+    expect(loadConfig({ IDEMPOTENCY_RETENTION_MS: "60000" }).idempotencyRetentionMs).toBe(60_000);
+    expect(loadConfig({ IDEMPOTENCY_RETENTION_MS: "604800000" }).idempotencyRetentionMs).toBe(604_800_000);
   });
 
   it("rejects out-of-range idempotency configuration", () => {

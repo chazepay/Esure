@@ -28,6 +28,10 @@ export interface PoolHealthMetrics {
   idleCount: number;
   /** Requests waiting for a client. */
   waitingCount: number;
+  /** Configured maximum pool clients. */
+  maxCount: number;
+  /** True when requests are waiting or every pool slot is occupied with no idle client. */
+  saturated: boolean;
   /** Count of idle-error events since the pool was created; never includes error detail. */
   poolErrorCount: number;
 }
@@ -60,10 +64,14 @@ export class Database {
    * No connection string, query text, or client identity is included.
    */
   poolHealth(): PoolHealthMetrics {
+    const maxCount = this.pool.options.max ?? 10;
+    const saturated = isPoolSaturated(this.pool.totalCount, this.pool.idleCount, this.pool.waitingCount, maxCount);
     return {
       totalCount: this.pool.totalCount,
       idleCount: this.pool.idleCount,
       waitingCount: this.pool.waitingCount,
+      maxCount,
+      saturated,
       poolErrorCount: this.#poolErrorCount,
     };
   }
@@ -89,6 +97,10 @@ export class Database {
 
   async readiness(): Promise<void> { await this.query("SELECT 1"); }
   async close(): Promise<void> { await this.pool.end(); }
+}
+
+export function isPoolSaturated(totalCount: number, idleCount: number, waitingCount: number, maxCount: number): boolean {
+  return waitingCount > 0 || (totalCount >= maxCount && idleCount === 0);
 }
 
 export async function runMigrations(database: Database, directory = packageMigrationsDir, role?: "esure_migrations"): Promise<void> {
@@ -183,6 +195,64 @@ export async function migrationStatus(database: Database, directory = packageMig
     .map((file) => ({ version: file.version, filename: file.filename }));
 
   return { applied, pending, unexpected, mismatched };
+}
+
+export interface MigrationRollbackRehearsalTarget {
+  version: number;
+  downFilename: string;
+  destructiveOperations: string[];
+  missingDownMigration: boolean;
+}
+
+export interface MigrationRollbackRehearsalReport {
+  safe: boolean;
+  targets: MigrationRollbackRehearsalTarget[];
+  missing: number;
+  destructive: number;
+}
+
+/** Read-only rollback rehearsal. It never executes down SQL or changes the database. */
+export async function migrationRollbackRehearsal(
+  database: Database,
+  directory = packageMigrationsDir,
+): Promise<MigrationRollbackRehearsalReport> {
+  const status = await migrationStatus(database, directory);
+  if (status.mismatched.length > 0 || status.unexpected.length > 0) {
+    throw new Error("Migration state is incompatible; resolve unexpected or checksum-mismatched migrations first");
+  }
+
+  let filenames: string[];
+  try {
+    filenames = (await readdir(directory)).filter((file) => /^\d{3}_[a-z0-9_]+\.down\.sql$/.test(file)).sort();
+  } catch (error) {
+    const cause = error instanceof Error ? error.message : String(error);
+    throw new Error(`Migration directory not found or unreadable: ${directory} (${cause})`);
+  }
+
+  const byVersion = new Map<number, string>();
+  for (const filename of filenames) {
+    const match = /^(\d{3})_/.exec(filename);
+    if (match) byVersion.set(Number(match[1]), filename);
+  }
+
+  const targets: MigrationRollbackRehearsalTarget[] = [];
+  for (const applied of [...status.applied].sort((a, b) => b.version - a.version)) {
+    const downFilename = byVersion.get(applied.version);
+    if (!downFilename) {
+      targets.push({ version: applied.version, downFilename: "", destructiveOperations: [], missingDownMigration: true });
+      continue;
+    }
+    const sql = await readFile(resolve(directory, downFilename), "utf8");
+    const destructiveOperations = [...new Set(
+      (sql.match(/\b(DROP\s+(?:TABLE|COLUMN|SCHEMA|TYPE|CONSTRAINT)|TRUNCATE(?:\s+TABLE)?|DELETE\s+FROM|ALTER\s+TABLE[^;\n]*DROP)\b/gi) ?? [])
+        .map((operation) => operation.replace(/\s+/g, " ").toUpperCase()),
+    )];
+    targets.push({ version: applied.version, downFilename, destructiveOperations, missingDownMigration: false });
+  }
+
+  const missing = targets.filter((target) => target.missingDownMigration).length;
+  const destructive = targets.filter((target) => target.destructiveOperations.length > 0).length;
+  return { safe: missing === 0 && destructive === 0, targets, missing, destructive };
 }
 
 /** True for Postgres "undefined_table" (42P01) — the migrations table does not exist yet. */

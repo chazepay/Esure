@@ -7,17 +7,21 @@ import type { Database } from "./database.js";
 export interface RunStore {
   create(run: RunReport): void | Promise<void>;
   get(id: string): RunReport | undefined | Promise<RunReport | undefined>;
+  getVersioned(id: string): VersionedRun | undefined | Promise<VersionedRun | undefined>;
   /**
-   * Update a run. Callers that need optimistic concurrency protection should
-   * pass the `expectedVersion` they received from their own `get()` call.
-   * When omitted, the implementation falls back to its own cached version
-   * (backwards compatible, but weaker — two interleaved callers may race).
+   * Update a run only if the caller's observed revision is still current.
    */
-  update(id: string, update: Partial<RunReport>, expectedVersion?: number): RunReport | Promise<RunReport>;
+  update(id: string, update: Partial<RunReport>, expectedVersion: number): RunReport | Promise<RunReport>;
+}
+
+export interface VersionedRun {
+  report: RunReport;
+  revision: number;
 }
 
 export class InMemoryRunStore implements RunStore {
   readonly #runs = new Map<string, RunReport>();
+  readonly #versions = new Map<string, number>();
 
   constructor(
     private readonly maxEntries = 500,
@@ -36,29 +40,37 @@ export class InMemoryRunStore implements RunStore {
       const terminal = [...this.#runs.entries()].find(([, candidate]) => isTerminal(candidate));
       if (!terminal) throw new RunCapacityError("The run store is full with active runs. Try again later.");
       this.#runs.delete(terminal[0]);
+      this.#versions.delete(terminal[0]);
     }
     this.#runs.set(run.id, structuredClone(run));
+    this.#versions.set(run.id, 0);
   }
 
   get(id: string): RunReport | undefined {
-    this.removeExpired();
-    const run = this.#runs.get(id);
-    return run ? structuredClone(run) : undefined;
+    return this.getVersioned(id)?.report;
   }
 
-  update(id: string, update: Partial<RunReport>, _expectedVersion?: number): RunReport {
+  getVersioned(id: string): VersionedRun | undefined {
+    this.removeExpired();
+    const run = this.#runs.get(id);
+    return run ? { report: structuredClone(run), revision: this.#versions.get(id) ?? 0 } : undefined;
+  }
+
+  update(id: string, update: Partial<RunReport>, expectedVersion: number): RunReport {
     this.removeExpired();
     const current = this.#runs.get(id);
     if (!current) throw new Error(`Run ${id} does not exist`);
+    if (this.#versions.get(id) !== expectedVersion) throw new OptimisticConcurrencyError(id);
     const updated = { ...current, ...structuredClone(update) };
     this.#runs.set(id, updated);
+    this.#versions.set(id, expectedVersion + 1);
     return structuredClone(updated);
   }
 
   markOrphaned({ ageThresholdMs, activeRunIds = new Set(), dryRun = false }: { ageThresholdMs: number; activeRunIds?: ReadonlySet<string>; dryRun?: boolean } = { ageThresholdMs: 0 }): number {
     const cutoff = this.now() - ageThresholdMs;
     let count = 0;
-    for (const [, run] of this.#runs) {
+    for (const [id, run] of this.#runs) {
       if (isTerminal(run)) continue;
       if (activeRunIds.has(run.id)) continue;
       if (Date.parse(run.createdAt) > cutoff) continue;
@@ -66,6 +78,7 @@ export class InMemoryRunStore implements RunStore {
         run.status = "failed";
         run.completedAt = new Date(this.now()).toISOString();
         run.error = { code: "SERVER_SHUTDOWN", message: "Run marked failed by orphan cleanup.", category: "internal", retryable: false };
+        this.#versions.set(id, (this.#versions.get(id) ?? 0) + 1);
       }
       count++;
     }
@@ -76,7 +89,10 @@ export class InMemoryRunStore implements RunStore {
     const cutoff = this.now() - this.retentionMs;
     for (const [id, run] of this.#runs) {
       const terminalAt = run.completedAt ? Date.parse(run.completedAt) : Number.NaN;
-      if (isTerminal(run) && Number.isFinite(terminalAt) && terminalAt <= cutoff) this.#runs.delete(id);
+      if (isTerminal(run) && Number.isFinite(terminalAt) && terminalAt <= cutoff) {
+        this.#runs.delete(id);
+        this.#versions.delete(id);
+      }
     }
   }
 }
@@ -99,8 +115,6 @@ interface PersistedRunRow extends QueryResultRow {
 }
 
 export class PostgresRunStore implements RunStore {
-  readonly #versions = new Map<string, number>();
-
   constructor(
     private readonly database: Database,
     private readonly retentionMs = 3_600_000,
@@ -119,6 +133,10 @@ export class PostgresRunStore implements RunStore {
   }
 
   async get(id: string): Promise<RunReport | undefined> {
+    return (await this.getVersioned(id))?.report;
+  }
+
+  async getVersioned(id: string): Promise<VersionedRun | undefined> {
     const result = await this.database.query<PersistedRunRow>(
       `SELECT run_id, scenario_id, scenario_version, scenario_schema_version,
         scenario_content_hash, network, status, version, created_at, completed_at,
@@ -130,16 +148,10 @@ export class PostgresRunStore implements RunStore {
       [id, this.retentionMs],
     );
     const row = result.rows[0];
-    if (row) this.#versions.set(id, row.version);
-    return row ? reportFromRow(row) : undefined;
+    return row ? { report: reportFromRow(row), revision: row.version } : undefined;
   }
 
-  async update(id: string, update: Partial<RunReport>, expectedVersion?: number): Promise<RunReport> {
-    // Prefer the version the caller observed from their own get() call.
-    // Fall back to the shared cache only when the caller did not supply one,
-    // which preserves backwards compatibility at the cost of weaker isolation
-    // when two callers interleave get→update on the same run id.
-    const resolvedExpectedVersion = expectedVersion ?? this.#versions.get(id) ?? 0;
+  async update(id: string, update: Partial<RunReport>, expectedVersion: number): Promise<RunReport> {
     const current = await this.get(id);
     if (!current) throw new Error(`Run ${id} does not exist`);
     const updated = sanitizeRunReport({ ...current, ...structuredClone(update) });
@@ -162,10 +174,9 @@ export class PostgresRunStore implements RunStore {
       WHERE run_id = $1
         AND version = $2
         AND (completed_at IS NULL OR completed_at > clock_timestamp() - ($16 * interval '1 millisecond'))`,
-      [id, resolvedExpectedVersion, ...runValues(updated).slice(1), this.retentionMs],
+      [id, expectedVersion, ...runValues(updated).slice(1), this.retentionMs],
     );
     if (result.rowCount !== 1) throw new OptimisticConcurrencyError(id);
-    this.#versions.set(id, resolvedExpectedVersion + 1);
     return structuredClone(updated);
   }
 
@@ -285,6 +296,7 @@ export class PostgresRunStore implements RunStore {
     );
     return result.rowCount ?? 0;
   }
+
 }
 
 /**
@@ -365,6 +377,7 @@ function sanitizeRunReport(run: RunReport): RunReport {
       expected: sanitizeAssertionValue(assertion.expected),
       actual: sanitizeAssertionValue(assertion.actual),
       message: redactAccountMaterial(assertion.message),
+      ...(assertion.subject && { subject: assertion.subject }),
     })),
     ...(run.error && {
       error: {

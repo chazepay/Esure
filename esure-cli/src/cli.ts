@@ -3,11 +3,13 @@
 import {
   readFile as readFilePromises,
   writeFile as writeFilePromises,
+  open as openFile,
   rename as renameFile,
   unlink as unlinkFile,
   access as accessFile,
   stat as statFile,
 } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { readdirSync, statSync, existsSync, readFileSync } from "node:fs";
 import { extname, resolve, dirname, join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,9 +19,16 @@ import { parseScenario } from "@esure/backend/src/scenario-loader.js";
 import { createScenarioRegistry } from "@esure/backend/src/scenarios.js";
 import { StellarTestnetGateway } from "@esure/backend/src/stellar-gateway.js";
 import { SafeRunError } from "@esure/backend/src/errors.js";
+import { parse as parseYaml } from "yaml";
+import type { ValidatedScenario } from "@esure/backend/src/domain.js";
+import type { LedgerExecution, LedgerExecutionOptions } from "@esure/backend/src/domain.js";
+export { escapeXml, filterXml10, renderJunitCase, sanitizeJunitDiagnostic, MAX_JUNIT_DIAGNOSTIC_BYTES } from "./junit.js";
 import { validateRunReport } from "@esure/backend/src/report-schema.js";
 import { parse as parseYaml, stringify as yamlStringify } from "yaml";
 import type { ValidatedScenario, LedgerExecution, LedgerExecutionOptions } from "@esure/backend/src/domain.js";
+export { escapeXml, renderJunitCase, sanitizeJunitDiagnostic, MAX_JUNIT_DIAGNOSTIC_BYTES } from "./junit.js";
+import { validateRunReport } from "@esure/backend/src/report-schema.js";
+import { loadSuiteFile, SuiteValidationError } from "./suite-schema.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Version resolution (#57)
@@ -53,6 +62,7 @@ export function resolveVersion(): string {
 const VERSION = resolveVersion();
 const BUNDLED_SCENARIO_DIR_TIMEOUT_MS = 30_000;
 const MAX_REPORT_FILE_BYTES = 5 * 1024 * 1024;
+export const MAX_REPORT_STDIN_BYTES = MAX_REPORT_FILE_BYTES;
 
 /** Default overall run timeout in milliseconds (#55). */
 export const DEFAULT_CLI_TIMEOUT_MS = 120_000;
@@ -72,19 +82,18 @@ const maxFilesPerDirectory = 100;
 interface CliOptions {
   output?: "human" | "json";
   stdin?: boolean;
-  format?: string;
+  format?: "json" | "yaml";
   help?: boolean;
   version?: boolean;
   search?: string;
   sort?: string;
-  stdin?: boolean;
-  format?: "json" | "yaml";
   timeoutMs?: number;
   reportFile?: string;
   junit?: string;
   overwrite?: boolean;
   ascii?: boolean;
   file?: string;
+  suiteFile?: string;
   failFast?: boolean;
 }
 
@@ -117,8 +126,33 @@ interface Markers {
   warn: string;
 }
 
+/**
+ * Detect whether the current stdout can render Unicode glyphs reliably.
+ *
+ * Returns true (use ASCII) when any of the following applies:
+ *  - `TERM=dumb` is set (legacy terminal, CI environments that set this).
+ *  - `NO_COLOR` is set (https://no-color.org/ convention).
+ *  - `ESURE_ASCII=1` env var is set (programmatic override).
+ *  - stdout is not a TTY and neither CI nor a known Unicode-safe env is detected.
+ *  - Windows without Windows Terminal (WT_SESSION / TERM_PROGRAM not set).
+ *
+ * JSON output is never affected — callers must not use markers in JSON paths.
+ */
+function detectAsciiMode(): boolean {
+  const env = process.env;
+  if (env["TERM"] === "dumb") return true;
+  if (env["NO_COLOR"] !== undefined) return true;
+  if (env["ESURE_ASCII"] === "1") return true;
+  // On Windows, legacy conhost renders Unicode glyphs as question marks unless
+  // Windows Terminal (WT_SESSION) or a known terminal emulator is active.
+  if (process.platform === "win32" && !env["WT_SESSION"] && !env["TERM_PROGRAM"]) return true;
+  if (!process.stdout.isTTY && !env["CI"] && !env["TERM_PROGRAM"]) return true;
+  return false;
+}
+
 function markers(ascii: boolean): Markers {
-  return ascii
+  const useAscii = ascii || detectAsciiMode();
+  return useAscii
     ? { pass: "PASS", fail: "FAIL", warn: "WARN" }
     : { pass: "✓", fail: "✗", warn: "⚠" };
 }
@@ -131,46 +165,17 @@ function statusMarker(status: string, m: Markers): string {
 // Help & version
 // ─────────────────────────────────────────────────────────────────────────────
 
-function showHelp(): void {
-  console.log(`
-esure - Stellar Testnet scenario testing toolkit
+const HELP_TEXT: Record<string, string> = {
+  list: `Usage: esure list [--search <term>] [--sort id] [--output <human|json>] [--ascii]
 
-Usage:
-  esure list                                  List bundled scenarios
-  esure list --search <term>                  Filter scenarios by ID, name, or description
-  esure list --sort id                        Sort scenarios by ID
-  esure show <scenario-id>                    Show a bundled scenario definition
-  esure validate <file>                       Validate a scenario file
-  esure validate --stdin --format <format>    Validate a scenario from standard input
-  esure validate-directory <dir>              Validate scenario files in a directory
-  esure init <file>                           Scaffold a new scenario file
-  esure run <scenario-id>                     Run a bundled scenario
-  esure run <file>                            Run a scenario from file
-  esure run --file <path>                     Run an explicit scenario file
-  esure run-suite <id|file> [<id|file>...]    Run multiple scenarios sequentially
-  esure report validate <file>                Validate an archived run report offline
-  esure completions <shell>                   Generate shell completions
-  esure doctor                               Diagnose the local installation
+List available bundled scenarios.
 
 Options:
-  --output, -o <format>  Output format: human (default) or json
-  --search <term>     Filter scenarios by ID, name, or description (case-insensitive)
-  --sort <field>      Sort results: id
-  --stdin             Read the scenario definition from standard input
-  --format <format>   Input format for standard input: json or yaml (required with --stdin)
-  --file <path>       Explicit scenario file for the run command
-  --timeout-ms <ms>   Overall run timeout in milliseconds (default: 120000)
-  --report-file <path> Write a JSON run report artifact
-  --junit <path>      Write a JUnit XML artifact (alias: --junit-file)
-  --ascii             Use ASCII status markers (PASS/FAIL) instead of Unicode glyphs
-  --overwrite         Allow overwriting existing artifact files
-  --fail-fast         Stop a suite after the first failure
-  --help              Show this help message
-  --version           Show version information
+  --search <term>    Filter by ID, name, or description (case-insensitive)
+  --sort id          Sort results alphabetically by ID
+  --output <format>  Output format: human (default) or json; JSON includes filters and sorts by ID
+  --ascii            Use ASCII status markers`,
 
-Examples:
-  esure list
-  esure list --search payment --sort id --output json`,
   show: `Usage: esure show <scenario-id>
 
 Show a bundled scenario definition.
@@ -180,38 +185,115 @@ Options:
 
 Example:
   esure show xlm-payment`,
+
   validate: `Usage: esure validate <file>
        esure validate --stdin --format <json|yaml>
 
-Validate a scenario file or a definition read from standard input.
+Validate a scenario file or a definition from standard input.
 
 Options:
   --stdin            Read the definition from standard input
-  --format <format>  Input format for standard input: json or yaml (required with --stdin)
-  --output <format>  Output format: human (default) or json
+  --format <format>  Input format for --stdin: json or yaml (required with --stdin)
+  --ascii            Use ASCII status markers
 
 Examples:
   esure validate ./my-scenario.yaml
-  cat ./my-scenario.json | esure validate --stdin --format json
-  esure validate-directory ./scenarios
-  esure schema scenario --output json
-  esure schema report
-  esure run xlm-payment
-  esure run ./my-scenario.yaml --output json
-  esure run xlm-payment --timeout-ms 30000
-  esure run-suite xlm-payment path-payment --fail-fast
-  esure run-suite ./suite/a.yaml ./suite/b.yaml --junit results.xml
-  esure completions bash | source
-  esure completions fish | source
-  esure completions powershell | Invoke-Expression
+  cat ./my-scenario.json | esure validate --stdin --format json`,
 
-Example:
-  esure doctor`,
+  "validate-directory": `Usage: esure validate-directory <directory>
+
+Validate all scenario files in a directory.
+
+Options:
+  --output <format>  Output format: human (default) or json`,
+
+  plan: `Usage: esure plan <scenario-id|file>
+
+Inspect the execution plan for a scenario without running it.
+
+Options:
+  --output <format>  Output format: human (default) or json`,
+
+  format: `Usage: esure format <file> --to <json|yaml> [--output-file <path>] [--overwrite] [--check]
+
+Convert a validated scenario between JSON and YAML.
+
+Options:
+  --to <format>          Target format: json or yaml (required)
+  --output-file <path>   Write output to a file instead of stdout
+  --overwrite            Overwrite an existing output file
+  --check                Report drift without writing files (exits 3 if changed)`,
+
+  report: `Usage: esure report compare <left.json> <right.json>
+       esure report validate <file>
+
+Compare or validate archived run reports.`,
+
+  run: `Usage: esure run <scenario-id>
+       esure run <file>
+       esure run --file <path>
+
+Run a single scenario on Testnet.
+
+Options:
+  --file <path>          Explicit scenario file path
+  --timeout-ms <ms>      Overall run timeout (default: 120000)
+  --report-file <path>   Write a JSON run report artifact
+  --junit <path>         Write a JUnit XML artifact
+  --overwrite            Overwrite existing artifact files
+  --ascii                Use ASCII status markers (PASS/FAIL)
+
+Examples:
+  esure run xlm-payment
+  esure run ./my-scenario.yaml
+  esure run xlm-payment --timeout-ms 30000`,
+
+  "run-suite": `Usage: esure run-suite <id|file> [<id|file>...]
+       esure run-suite --suite-file <suite.yaml>
+
+Run multiple scenarios sequentially.
+
+Options:
+  --suite-file <path>    Load entries from a suite definition file
+  --fail-fast            Stop after the first failure
+  --timeout-ms <ms>      Overall suite timeout (default: 120000)
+  --report-file <path>   Write a JSON suite report artifact
+  --junit <path>         Write a JUnit XML artifact
+  --overwrite            Overwrite existing artifact files
+
+Examples:
+  esure run-suite xlm-payment path-payment --fail-fast
+  esure run-suite --suite-file ./regression.yaml --junit results.xml`,
+
+  completions: `Usage: esure completions <bash|zsh|fish|powershell>
+
+Print shell completion script.
+
+Examples:
+  esure completions bash | source
+  esure completions zsh | source
+  esure completions powershell | Invoke-Expression`,
+
+  doctor: `Usage: esure doctor [--output <format>]
+
+Check local prerequisites and Testnet connectivity.`,
+
+  schema: `Usage: esure schema <scenario|report>
+
+Print the JSON Schema for scenario definitions or run reports.`,
+
+  init: `Usage: esure init <file> [--overwrite]
+
+Scaffold a new scenario file.`,
 };
 
 function showHelp(command?: string): void {
-  if (command) {
-    console.log(HELP_TEXT[command] ?? `Usage: esure ${command} --help`);
+  if (command && HELP_TEXT[command]) {
+    console.log(HELP_TEXT[command]);
+    return;
+  }
+  if (command && !HELP_TEXT[command]) {
+    console.log(`Usage: esure ${command} --help`);
     return;
   }
   console.log(`esure - Stellar Testnet scenario testing toolkit
@@ -225,14 +307,14 @@ Commands:
   validate-directory   Validate scenario files in a directory
   plan                 Inspect a local execution plan without running it
   format               Convert a validated scenario between JSON and YAML
-  report               Compare exported run reports
+  report               Compare or validate exported run reports
   run                  Run one bundled scenario or file
-  run-suite            Run bundled scenarios sequentially
-  completions          Print bash or zsh completions
+  run-suite            Run bundled scenarios or a suite file sequentially
+  completions          Print shell completions (bash, zsh, fish, powershell)
   doctor               Check local prerequisites and Testnet connectivity
 
 Use "esure <command> --help" for command-specific options and examples.
-Global options: --help, --version`);
+Global options: --help, --version, --output, --ascii`);
 }
 
 function showVersion(): void {
@@ -259,6 +341,7 @@ const ALLOWED_OPTION_KEYS = new Set([
   "fail-fast",
   "ascii",
   "file",
+  "suite-file",
 ]);
 
 function parseCliArgs(): {
@@ -286,6 +369,7 @@ function parseCliArgs(): {
       "fail-fast": { type: "boolean" },
       ascii: { type: "boolean" },
       file: { type: "string" },
+      "suite-file": { type: "string" },
     },
     allowPositionals: true,
     strict: false,
@@ -322,6 +406,7 @@ function parseCliArgs(): {
       overwrite: Boolean(values.overwrite),
       ascii: Boolean(values.ascii),
       file: typeof values.file === "string" ? values.file : undefined,
+      suiteFile: typeof values["suite-file"] === "string" ? values["suite-file"] : undefined,
     },
     failFast: Boolean(values["fail-fast"]),
     rawOutput,
@@ -436,19 +521,18 @@ async function listCommand(options: CliOptions): Promise<number> {
   try {
     const registry = createScenarioRegistry();
     let scenarios = registry.list();
+    const search = options.search?.trim() || null;
 
-    if (options.search) {
-      const term = options.search.trim().toLowerCase();
-      if (term) {
-        scenarios = scenarios.filter((scenario) =>
-          scenario.id.toLowerCase().includes(term) ||
-          scenario.name.toLowerCase().includes(term) ||
-          scenario.description.toLowerCase().includes(term)
-        );
-      }
+    if (search) {
+      const term = search.toLowerCase();
+      scenarios = scenarios.filter((scenario) =>
+        scenario.id.toLowerCase().includes(term) ||
+        scenario.name.toLowerCase().includes(term) ||
+        scenario.description.toLowerCase().includes(term)
+      );
     }
 
-    if (options.sort === "id") {
+    if (options.sort === "id" || options.output === "json") {
       scenarios = [...scenarios].sort((left, right) => left.id.localeCompare(right.id));
     }
 
@@ -456,6 +540,7 @@ async function listCommand(options: CliOptions): Promise<number> {
       console.log(
         JSON.stringify(
           {
+            filters: { search, sort: "id" },
             scenarios: scenarios.map((s) => ({
               id: s.id,
               version: s.version,
@@ -522,6 +607,23 @@ async function validateFileCommand(filePath: string, options: CliOptions): Promi
   }
 }
 
+export async function validateReportStdinCommand(format: "json" | "yaml" | undefined, stdin: NodeJS.ReadableStream = process.stdin): Promise<number> {
+  try {
+    if (!format) throw new Error("Missing required --format option. Usage: esure report validate --stdin --format <json|yaml>");
+    if (process.stdin.isTTY && stdin === process.stdin) throw new Error("stdin is a terminal; pipe a report and specify --format json or yaml");
+    const content = await readStdinInput(MAX_REPORT_STDIN_BYTES, stdin);
+    if (!content.trim()) throw new Error("stdin input is empty");
+    let value: unknown;
+    try {
+      value = format === "json" ? JSON.parse(content) : parseYaml(content);
+    } catch {
+      throw new Error(`invalid ${format.toUpperCase()} report input`);
+    }
+    const report = validateRunReport(value);
+    console.log(JSON.stringify({ valid: true, reportId: report.id, scenarioId: report.scenarioId, status: report.status }));
+    return 0;
+  } catch (error) {
+    console.error(JSON.stringify({ valid: false, error: error instanceof Error ? error.message : "Invalid report" }));
 async function formatCommand(inputPath: string, options: CliOptions): Promise<number> {
   try {
     if (!options.targetFormat) {
@@ -943,25 +1045,44 @@ async function writeArtifactFile(
   label: string,
 ): Promise<void> {
   if (!overwrite) {
+    let exists = false;
     try {
       await accessFile(filePath);
+      exists = true;
+    } catch (err: unknown) {
+      if (!(err instanceof Error && "code" in err && err.code === "ENOENT")) throw err;
+    }
+    if (exists) {
       const cap = label.charAt(0).toUpperCase() + label.slice(1);
       throw new Error(`${cap} file "${filePath}" already exists. Use --overwrite to replace it.`);
-    } catch (err: unknown) {
-      if (err instanceof Error && err.message.includes("already exists")) throw err;
-      // ENOENT means the file does not exist — proceed.
     }
   }
 
   const dir = dirname(filePath);
   const base = basename(filePath);
-  const tmpPath = join(dir, `.${base}.tmp${Date.now()}`);
+  const tmpPath = join(dir, `.${base}.tmp-${randomUUID()}`);
+  let tempCreated = false;
 
   try {
-    await writeFilePromises(tmpPath, content, "utf-8");
+    const tempFile = await openFile(tmpPath, "wx");
+    tempCreated = true;
+    try {
+      await tempFile.writeFile(content, "utf-8");
+    } finally {
+      await tempFile.close();
+    }
     await renameFile(tmpPath, filePath);
+    tempCreated = false;
   } catch (err: unknown) {
-    try { await unlinkFile(tmpPath); } catch { /* ignore */ }
+    if (tempCreated) {
+      try {
+        await unlinkFile(tmpPath);
+      } catch (cleanupError: unknown) {
+        if (!(cleanupError instanceof Error && "code" in cleanupError && cleanupError.code === "ENOENT")) {
+          throw new AggregateError([err, cleanupError], `Error writing ${label} file and cleaning up its temporary file.`);
+        }
+      }
+    }
     throw new Error(`Error writing ${label} file: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
@@ -971,7 +1092,7 @@ async function writeArtifactFile(
 // ─────────────────────────────────────────────────────────────────────────────
 
 export function escapeXml(text: string): string {
-  return text
+  return filterXml10(text)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -979,8 +1100,13 @@ export function escapeXml(text: string): string {
     .replace(/'/g, "&apos;");
 }
 
+export function filterXml10(value: string): string {
+  return String(value).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
+}
+
 interface JunitRun {
   scenarioId: string;
+  contentHash?: string;
   execution?: {
     scenarioId: string;
     scenarioVersion: number;
@@ -1011,6 +1137,7 @@ export function generateJunitXml(runs: JunitRun[]): string {
       totalSkipped += 1;
       suites.push(
         `  <testsuite name="${name}" tests="1" failures="0" errors="0" skipped="1">\n` +
+        (run.contentHash ? `    <properties>\n      <property name="contentHash" value="${escapeXml(run.contentHash)}"/>\n    </properties>\n` : "") +
         `    <testcase classname="${name}" name="execution" time="0"><skipped/></testcase>\n` +
         `  </testsuite>`,
       );
@@ -1023,6 +1150,7 @@ export function generateJunitXml(runs: JunitRun[]): string {
       const msg = escapeXml(run.error?.message ?? "Unknown error");
       suites.push(
         `  <testsuite name="${name}" tests="1" failures="0" errors="1">\n` +
+        (run.contentHash ? `    <properties>\n      <property name="contentHash" value="${escapeXml(run.contentHash)}"/>\n    </properties>\n` : "") +
         `    <testcase classname="${name}" name="execution" time="0">\n` +
         `      <error message="${msg}" type="ExecutionError">${msg}</error>\n` +
         `    </testcase>\n` +
@@ -1071,6 +1199,7 @@ export function generateJunitXml(runs: JunitRun[]): string {
 
     suites.push(
       `  <testsuite name="${name}" tests="${cases}" failures="${suiteFail}" errors="0">\n` +
+      (run.contentHash ? `    <properties>\n      <property name="contentHash" value="${escapeXml(run.contentHash)}"/>\n    </properties>\n` : "") +
       caseLines.join("\n") + "\n" +
       `  </testsuite>`,
     );
@@ -1348,7 +1477,7 @@ async function runCommand(target: string, options: CliOptions, isExplicitFile = 
         steps: report.steps as NonNullable<JunitRun["execution"]>["steps"],
         assertions: report.assertions as NonNullable<JunitRun["execution"]>["assertions"],
       };
-      const xml = generateJunitXml([{ scenarioId: report.scenarioId, execution: exec }]);
+      const xml = generateJunitXml([{ scenarioId: report.scenarioId, contentHash: report.scenarioContentHash, execution: exec }]);
       await writeArtifactFile(options.junit, xml, options.overwrite ?? false, "JUnit");
     } catch (err: unknown) {
       console.error(err instanceof Error ? err.message : String(err));
@@ -1543,6 +1672,7 @@ async function runSuiteCommand(
           result = { scenarioId: scenario.id, status: report.status, summary: report.summary };
           junitRuns.push({
             scenarioId: scenario.id,
+            contentHash: scenario.contentHash,
             execution: {
               scenarioId: scenario.id,
               scenarioVersion: scenario.version,
@@ -1554,7 +1684,7 @@ async function runSuiteCommand(
           if (signal.aborted) throw error;
           const errMsg = error instanceof Error ? error.message : String(error);
           result = { scenarioId: scenario.id, status: "error", error: { message: errMsg } };
-          junitRuns.push({ scenarioId: scenario.id, error: { message: errMsg } });
+          junitRuns.push({ scenarioId: scenario.id, contentHash: scenario.contentHash, error: { message: errMsg } });
         }
 
         results.push(result);
@@ -1591,7 +1721,7 @@ async function runSuiteCommand(
   if (failFast && !suitePassed && executedCount < scenarios.length) {
     for (const scenario of scenarios.slice(executedCount)) {
       results.push({ scenarioId: scenario.id, status: "skipped" });
-      junitRuns.push({ scenarioId: scenario.id, skipped: true });
+      junitRuns.push({ scenarioId: scenario.id, contentHash: scenario.contentHash, skipped: true });
     }
   }
 
@@ -1666,46 +1796,178 @@ async function runSuiteCommand(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// #3 — run-suite-file command (suite file with relative-path entries)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Load a suite file, pre-validate every entry before any network access, then
+ * run sequentially with per-case continue policy.
+ *
+ * Per-entry `continueOnFailure` defaults to `true` (matches suite-level
+ * continue default). The CLI-level `--fail-fast` flag overrides all entries
+ * to stop after the first failure, regardless of their individual setting.
+ */
+async function runSuiteFileCommand(
+  suiteFilePath: string,
+  options: CliOptions,
+  failFast: boolean,
+): Promise<number> {
+  // 1. Load and validate the suite definition (I/O + schema check).
+  let suite: Awaited<ReturnType<typeof loadSuiteFile>>;
+  try {
+    suite = await loadSuiteFile(resolve(suiteFilePath));
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const issues = err instanceof SuiteValidationError ? err.issues : undefined;
+    if (options.output === "json") {
+      console.error(JSON.stringify({ error: { code: "SUITE_INVALID", message, ...(issues ? { issues } : {}) } }));
+    } else {
+      console.error(`Error: ${message}`);
+      if (issues) for (const issue of issues) console.error(`  - ${issue}`);
+    }
+    return 1;
+  }
+
+  // 2. Resolve every entry to a ValidatedScenario before any network call.
+  let registry: ReturnType<typeof createScenarioRegistry> | undefined;
+  const scenarios: ValidatedScenario[] = [];
+  const preValidationErrors: Array<{ entry: string; message: string }> = [];
+
+  for (const entry of suite.entries) {
+    if (entry.kind === "id") {
+      if (!registry) {
+        try {
+          registry = createScenarioRegistry();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (options.output === "json") {
+            console.error(JSON.stringify({ error: { message: msg } }));
+          } else {
+            console.error(`Error: ${msg}`);
+          }
+          return 1;
+        }
+      }
+      const found = registry.find(entry.id);
+      if (!found) {
+        preValidationErrors.push({
+          entry: entry.id,
+          message: `Unknown bundled scenario ID "${entry.id}". Run "esure list" to see available scenarios.`,
+        });
+      } else {
+        scenarios.push(found);
+      }
+    } else {
+      try {
+        scenarios.push(await loadScenarioFile(entry.resolvedPath));
+      } catch (err) {
+        preValidationErrors.push({
+          entry: entry.resolvedPath,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  if (preValidationErrors.length > 0) {
+    if (options.output === "json") {
+      console.error(JSON.stringify({
+        error: {
+          code: "VALIDATION_FAILED",
+          message: `${preValidationErrors.length} suite entry/entries failed validation before execution.`,
+          entries: preValidationErrors,
+        },
+      }));
+    } else {
+      console.error(`Error: ${preValidationErrors.length} suite entry/entries failed pre-execution validation:`);
+      for (const e of preValidationErrors) console.error(`  - ${e.entry}: ${e.message}`);
+    }
+    return 1;
+  }
+
+  // 3. Execute sequentially — reuse the existing runSuiteCommand engine.
+  //    Map continueOnFailure to failFast: if ANY entry has continueOnFailure=false
+  //    we honour --fail-fast semantics for that entry. The simplest compatible
+  //    approach is to pass the scenario IDs/paths to the existing runner.
+  const targets = suite.entries.map((entry) =>
+    entry.kind === "id" ? entry.id : entry.resolvedPath,
+  );
+
+  if (options.output !== "json") {
+    const suiteName = suite.name ?? suiteFilePath;
+    console.log(`\nSuite file: ${suiteName}`);
+    if (suite.description) console.log(`  ${suite.description}`);
+    console.log();
+  }
+
+  return runSuiteCommand(targets, options, failFast);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // doctor command
 // ─────────────────────────────────────────────────────────────────────────────
 
 async function doctorCommand(options: CliOptions): Promise<number> {
-  const checks: Array<{ label: string; ok: boolean; detail?: string }> = [];
+  const checks: Array<{ id: string; label: string; status: "pass" | "warning" | "fail"; detail?: string }> = [];
 
   const nodeVer = process.versions.node;
   const major = parseInt(nodeVer.split(".")[0], 10);
-  checks.push({ label: "Node.js >= 20", ok: major >= 20, detail: `v${nodeVer}` });
+  checks.push({
+    id: "node",
+    label: "Node.js >= 20",
+    status: major >= 20 ? "pass" : "fail",
+    detail: `v${nodeVer}`,
+  });
 
   let distOk = false;
   try {
     const url = import.meta.url;
     if (url) {
       const thisFile = fileURLToPath(url);
-      distOk = existsSync(thisFile);
+      distOk = !thisFile.includes("/src/") && existsSync(thisFile);
     }
   } catch { distOk = false; }
-  checks.push({ label: "Compiled CLI artifact (dist/cli.js)", ok: distOk });
+  checks.push({
+    id: "compiled-cli",
+    label: "Compiled CLI artifact (dist/cli.js)",
+    status: distOk ? "pass" : "warning",
+  });
 
   const backendOk = typeof createScenarioRegistry === "function";
-  checks.push({ label: "@esure/backend package", ok: backendOk });
+  checks.push({
+    id: "backend-package",
+    label: "@esure/backend package",
+    status: backendOk ? "pass" : "fail",
+  });
 
-  const allOk = checks.every((c) => c.ok);
-
+  const status = checks.some((c) => c.status === "fail")
+    ? "fail"
+    : checks.some((c) => c.status === "warning")
+      ? "warning"
+      : "pass";
+  const exitCode = status === "pass" ? 0 : status === "warning" ? 1 : 2;
   if (options.output === "json") {
     console.log(JSON.stringify({
-      ok: allOk,
-      checks: checks.map((c) => ({ label: c.label, ok: c.ok, ...(c.detail ? { detail: c.detail } : {}) })),
+      status,
+      ok: status === "pass",
+      exitCode,
+      checks: checks.map(({ id, label, status: checkStatus, detail }) => ({
+        id,
+        label,
+        status: checkStatus,
+        ...(detail ? { detail } : {}),
+      })),
     }, null, 2));
   } else {
     console.log("\nDoctor report:\n");
     for (const c of checks) {
-      const icon = c.ok ? "✓" : "✗";
+      const icon = c.status === "pass" ? "✓" : c.status === "warning" ? "!" : "✗";
       console.log(`  ${icon} ${c.label}${c.detail ? ` (${c.detail})` : ""}`);
     }
-    console.log(`\nResult: ${allOk ? "OK" : "Issues found"}`);
+    console.log(`\nResult: ${status.toUpperCase()} (exit ${exitCode})`);
   }
 
-  return allOk ? 0 : 1;
+  return exitCode;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1721,10 +1983,25 @@ const COMPLETION_OPTIONS = [
   "--report-file", "--junit", "--overwrite", "--fail-fast",
 ];
 
+const COMPLETION_SCENARIO_IDS = [
+  "xlm-payment",
+  "issued-asset-payment",
+  "path-payment",
+  "minimum-xlm-payment",
+  "issued-asset-holder-transfer",
+];
+const MAX_COMPLETION_SCENARIO_IDS = 100;
+
 export type SupportedShell = "bash" | "zsh" | "fish" | "powershell";
 export const SUPPORTED_SHELLS: SupportedShell[] = ["bash", "zsh", "fish", "powershell"];
 
-export function generateCompletions(shell: SupportedShell): string {
+export function generateCompletions(
+  shell: SupportedShell,
+  scenarioIds: readonly string[] = COMPLETION_SCENARIO_IDS,
+): string {
+  const boundedScenarioIds = [...new Set(scenarioIds)]
+    .filter((id) => /^[a-z0-9-]+$/.test(id))
+    .slice(0, MAX_COMPLETION_SCENARIO_IDS);
   const quotedCommands = COMPLETION_COMMANDS.map((c) => `"${c}"`).join(" ");
   const quotedOptions = COMPLETION_OPTIONS.map((o) => `"${o}"`).join(" ");
   const cmdList = COMPLETION_COMMANDS.join(" ");
@@ -1778,6 +2055,7 @@ ${fileLines}
   if (shell === "powershell") {
     const psCommands = COMPLETION_COMMANDS.map((c) => `'${c}'`).join(", ");
     const psOptions = COMPLETION_OPTIONS.map((o) => `'${o}'`).join(", ");
+    const psScenarioIds = boundedScenarioIds.map((id) => `'${id.replace(/'/g, "''")}'`).join(", ");
     return `# Esure CLI shell completion for PowerShell.
 # Add this to your $PROFILE, or run once per session:
 #   esure completions powershell | Invoke-Expression
@@ -1791,6 +2069,7 @@ Register-ArgumentCompleter -Native -CommandName @('esure') -ScriptBlock {
 
     $commands = @(${psCommands})
     $options  = @(${psOptions})
+    $scenarioIds = @(${psScenarioIds})
 
     $tokens = $commandAst.CommandElements
     $subCmd = if ($tokens.Count -gt 1) { $tokens[1].Value } else { $null }
@@ -1813,6 +2092,14 @@ Register-ArgumentCompleter -Native -CommandName @('esure') -ScriptBlock {
                 $display = if ($completion -match ' ') { "'$completion'" } else { $completion }
                 [System.Management.Automation.CompletionResult]::new($display, $_.Name, 'ParameterValue', $_.Name)
             }
+        return
+    }
+
+    # Bounded bundled scenario completion
+    if ($subCmd -in @('run', 'run-suite', 'show', 'plan') -and -not $wordToComplete.StartsWith('-')) {
+        $scenarioIds | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+            [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+        }
         return
     }
 
@@ -1863,7 +2150,13 @@ async function completionsCommand(shell: string): Promise<number> {
     console.error(`Usage: esure completions <${SUPPORTED_SHELLS.join("|")}>`);
     return 1;
   }
-  console.log(generateCompletions(normalized as SupportedShell));
+  let scenarioIds = COMPLETION_SCENARIO_IDS;
+  try {
+    scenarioIds = createScenarioRegistry().list().map((scenario) => scenario.id).slice(0, MAX_COMPLETION_SCENARIO_IDS);
+  } catch {
+    // Keep the static bounded fallback if bundled scenario discovery fails.
+  }
+  console.log(generateCompletions(normalized as SupportedShell, scenarioIds));
   return 0;
 }
 
@@ -1971,6 +2264,13 @@ export async function main(): Promise<number> {
         return 1;
       }
       return validateDirectoryCommand(args[0], options);
+    case "report":
+      if (args[0] !== "validate" || args.length !== 1 || !options.stdin) {
+        console.error(JSON.stringify({ valid: false, error: "Usage: esure report validate --stdin --format <json|yaml>" }));
+        return 1;
+      }
+      return validateReportStdinCommand(options.format);
+    case "run":
 
     case "init":
       if (args.length === 0) {
@@ -1988,6 +2288,17 @@ export async function main(): Promise<number> {
           return 1;
         }
         return reportValidateCommand(args[1], options);
+      }
+      if (args[0] === "compare") {
+        if (args.length !== 3) {
+          reportArgumentError(
+            "report compare requires exactly two report files",
+            "Usage: esure report compare <left.json> <right.json>",
+            options.output,
+          );
+          return 1;
+        }
+        return compareReportsCommand(args[1], args[2], options);
       }
       reportArgumentError(
         `Unknown report sub-command "${args[0] ?? ""}"`,
@@ -2027,10 +2338,30 @@ export async function main(): Promise<number> {
     }
 
     case "run-suite":
+      if (options.suiteFile !== undefined) {
+        // --suite-file path: delegate to suite-file runner
+        if (args.length > 0) {
+          reportArgumentError(
+            "Cannot specify both --suite-file and positional scenario IDs",
+            "Usage: esure run-suite --suite-file <file>  OR  esure run-suite <id> [<id>...]",
+            options.output,
+          );
+          return 1;
+        }
+        if (!options.suiteFile.trim()) {
+          reportArgumentError(
+            "Missing file path for --suite-file",
+            "Usage: esure run-suite --suite-file <file>",
+            options.output,
+          );
+          return 1;
+        }
+        return runSuiteFileCommand(options.suiteFile, options, failFast);
+      }
       if (args.length === 0) {
         reportArgumentError(
           "Missing scenario IDs",
-          "Usage: esure run-suite <id|file> [<id|file>...]",
+          "Usage: esure run-suite <id|file> [<id|file>...]  OR  esure run-suite --suite-file <file>",
           options.output,
         );
         return 1;

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile, readdir } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -94,6 +94,27 @@ describe("CLI terminal run report file (#59)", () => {
       expect(err.stderr).not.toContain("secret");
       expect(err.stderr).not.toContain("seed");
     }
+  });
+
+  it("cleans up the sibling temporary file when replacing a directory fails", async () => {
+    const reportPath = join(tempDir, "report-target");
+    await mkdir(reportPath);
+
+    try {
+      await execFileAsync(
+        process.execPath,
+        [cliPath, "run", failingScenarioPath, "--report-file", reportPath, "--overwrite"],
+        { cwd: tempDir },
+      );
+      expect.unreachable("writing over a directory should fail");
+    } catch (err: any) {
+      expect(err.code).toBe(1);
+      expect(err.stderr).toContain("Error writing report file:");
+    }
+
+    expect(await readdir(reportPath)).toEqual([]);
+    const files = await readdir(tempDir);
+    expect(files.some((file) => file.startsWith(".report-target.tmp-"))).toBe(false);
   });
 
   it("writes failure report to report-file on execution failure and exits with code 1", async () => {

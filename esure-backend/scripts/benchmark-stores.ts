@@ -55,10 +55,12 @@ export function prepare(operation: Operation, workload: Workload, capacity: numb
   if (expired > 0) now += windowMs;
   const incoming = report("new-run", false);
   const patch = { status: "running" as const };
+  const targetId = `run-${target}`;
+  const targetRevision = operation === "update" ? store.getVersioned(targetId)?.revision ?? 0 : 0;
   let result: RunReport | undefined;
   return { size, expired, execute: () => {
-    if (operation === "get") result = store.get(`run-${target}`);
-    else if (operation === "update") result = store.update(`run-${target}`, patch);
+    if (operation === "get") result = store.get(targetId);
+    else if (operation === "update") result = store.update(targetId, patch, targetRevision);
     else store.create(incoming);
   }, verify: () => {
     if (operation !== "create") assert.equal(result?.id, `run-${target}`);

@@ -32,7 +32,7 @@ export function openApiDocument() {
     servers: [{ url: "/" }],
     paths: {
       "/health": { get: { operationId: "getHealth", responses: { "200": { description: "Healthy" } } } },
-      "/ready": { get: { operationId: "getReadiness", responses: { "200": { description: "Ready" }, "503": { description: "Database unavailable" } } } },
+      "/ready": { get: { operationId: "getReadiness", description: "Pool saturation is true when waitingCount is above zero or when every configured pool slot is occupied with no idle client. Saturation clears when waitingCount returns to zero and an idle client is available.", responses: { "200": { description: "Ready" }, "503": { description: "Database unavailable" } } } },
       "/api/v1/scenarios": {
         get: {
           operationId: "listScenarios",
@@ -67,6 +67,9 @@ export function openApiDocument() {
             "- Amount values (decimal strings) must not exceed Stellar's signed 64-bit stroops limit.",
             "- Payment memo and transactionMemoEquals memo must contain valid Unicode and at most 28 UTF-8 bytes, not characters. Empty text is permitted; an omitted memo means no memo.",
             "- transactionMemoEquals must reference a payment step and compares the successful Horizon transaction's text memo, not the input definition.",
+            "- manageSellOffer replacement: when `replaceOfferStep` is present it must reference an earlier manageSellOffer step on the same account with the same selling and buying assets; the runner reuses that step's resting offer ID so Stellar replaces the offer instead of creating a second resting offer.",
+            "- offerMatches must reference a manageSellOffer step and compares the resting offer's amount and price exactly as Horizon reports them (canonical decimals).",
+            "- offerCountEquals optional sellingAsset and buyingAsset filters must be declared together or omitted together.",
             "- Secret seeds and URLs are forbidden in all string fields.",
             "- The total serialized definition must not exceed 16 384 bytes.",
           ].join(" "),
@@ -164,6 +167,7 @@ export function openApiDocument() {
               },
             },
             "304": { description: "Run report unchanged; no response body." },
+            "400": { description: "INVALID_REQUEST — runId is not a UUID" },
             "404": { description: "Not found" },
           },
         },
@@ -182,6 +186,7 @@ export function openApiDocument() {
               },
             },
             "304": { description: "Report unchanged; no response body." },
+            "400": { description: "INVALID_REQUEST — runId is not a UUID" },
             "409": { description: "Run incomplete" },
             "404": { description: "Not found" },
           },

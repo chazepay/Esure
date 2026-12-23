@@ -1,38 +1,39 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { FAVORITES_STORAGE_KEY, readFavorites, writeFavorites } from "./favorites";
+import { describe, expect, it } from "vitest";
+import { MAX_FAVORITES, parseFavoriteIds } from "./favorites";
 
-describe("browser favorites storage", () => {
-  afterEach(() => {
-    window.localStorage.clear();
+describe("parseFavoriteIds", () => {
+  it("accepts valid scenario ID arrays and deduplicates entries", () => {
+    expect(parseFavoriteIds('["xlm-payment","issued-asset-payment","xlm-payment"]'))
+      .toEqual(new Set(["xlm-payment", "issued-asset-payment"]));
   });
 
-  it("accepts bounded scenario IDs, removes duplicates, and ignores invalid entries", () => {
-    window.localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify([
+  it.each(['"xlm-payment"', '{"xlm-payment":true}', "null", "not-json"])(
+    "returns an empty set for non-array or invalid JSON input: %s",
+    (stored) => {
+      expect(parseFavoriteIds(stored)).toEqual(new Set());
+    },
+  );
+
+  it("ignores invalid entries in mixed arrays", () => {
+    expect(parseFavoriteIds(JSON.stringify([
       "xlm-payment",
-      "xlm-payment",
-      "invalid id",
-      42,
+      {},
       null,
-      "a".repeat(65),
-      "issued-asset-payment",
-    ]));
-    expect(readFavorites()).toEqual(["xlm-payment", "issued-asset-payment"]);
+      42,
+      "Bad_ID",
+      "",
+      "x".repeat(65),
+      "xlm-payment",
+    ]))).toEqual(new Set(["xlm-payment"]));
   });
 
-  it.each(["null", "{}", '"xlm-payment"', "invalid json"])("returns no favorites for malformed stored value %s", (value) => {
-    window.localStorage.setItem(FAVORITES_STORAGE_KEY, value);
-    expect(readFavorites()).toEqual([]);
-  });
+  it("caps accepted favorites and continues past invalid entries", () => {
+    const storedIds = [
+      ...Array.from({ length: 150 }, (_, index) => `scenario-${index}`),
+      ...Array.from({ length: 5 }, () => null),
+    ];
 
-  it("writes favorites as a JSON array under the versioned origin-local key", () => {
-    writeFavorites(["xlm-payment"]);
-    expect(window.localStorage.getItem(FAVORITES_STORAGE_KEY)).toBe('["xlm-payment"]');
-  });
-
-  it("bounds and validates favorites written to browser storage", () => {
-    writeFavorites(["valid-id", "invalid id", ...Array.from({ length: 105 }, (_, index) => `scenario-${index}`)]);
-    const stored = JSON.parse(window.localStorage.getItem(FAVORITES_STORAGE_KEY) ?? "null") as unknown[];
-    expect(stored).toHaveLength(100);
-    expect(stored).not.toContain("invalid id");
+    expect(parseFavoriteIds(JSON.stringify(storedIds)).size).toBe(MAX_FAVORITES);
+    expect(parseFavoriteIds(JSON.stringify([{}, "scenario-valid"]))).toEqual(new Set(["scenario-valid"]));
   });
 });

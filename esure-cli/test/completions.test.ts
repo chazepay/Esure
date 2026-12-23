@@ -146,6 +146,17 @@ describe("generateCompletions unit tests (#158)", () => {
       }
     });
 
+    it("includes bounded bundled scenario IDs", () => {
+      const script = generateCompletions("powershell", ["xlm-payment", "issued-asset-payment"]);
+      expect(script).toContain("'xlm-payment'");
+      expect(script).toContain("'issued-asset-payment'");
+    });
+
+    it("escapes apostrophes in scenario IDs", () => {
+      const script = generateCompletions("powershell", ["bad'name"]);
+      expect(script).not.toContain("'bad'name'");
+    });
+
     it("handles options with hyphens safely (no unquoted concatenation)", () => {
       const script = generateCompletions("powershell");
       // All options must be wrapped in single quotes — never bare

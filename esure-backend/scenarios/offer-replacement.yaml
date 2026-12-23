@@ -1,0 +1,65 @@
+schemaVersion: 1
+id: offer-replacement
+version: 1
+name: Offer replacement by the same account and offer ID
+description: Place a resting sell offer and then update it through a second manageSellOffer step that reuses the first step's offer ID, verifying the replacement amount and price and that no duplicate resting offer remains.
+network: testnet
+accounts:
+  - id: issuer
+    generate: true
+    fund: true
+  - id: maker
+    generate: true
+    fund: true
+assets:
+  - id: xlm
+    type: native
+  - id: eur
+    type: issued
+    code: EUR
+    issuer: issuer
+steps:
+  - id: maker-trusts-eur
+    type: changeTrust
+    account: maker
+    asset: eur
+    limit: "1000"
+  - id: issuer-funds-maker-eur
+    type: payment
+    from: issuer
+    to: maker
+    asset: eur
+    amount: "100"
+  - id: place-eur-for-xlm-offer
+    type: manageSellOffer
+    account: maker
+    sellingAsset: eur
+    buyingAsset: xlm
+    amount: "100"
+    price: "1"
+  - id: replace-eur-for-xlm-offer
+    type: manageSellOffer
+    account: maker
+    sellingAsset: eur
+    buyingAsset: xlm
+    amount: "40"
+    price: "2.5"
+    replaceOfferStep: place-eur-for-xlm-offer
+assertions:
+  - type: stepSucceeded
+    step: place-eur-for-xlm-offer
+  - type: transactionConfirmed
+    step: replace-eur-for-xlm-offer
+  - type: offerMatches
+    step: replace-eur-for-xlm-offer
+    amount: "40"
+    price: "2.5"
+  - type: offerCountEquals
+    account: maker
+    sellingAsset: eur
+    buyingAsset: xlm
+    count: 1
+  - type: balanceEquals
+    account: maker
+    asset: eur
+    amount: "60"

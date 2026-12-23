@@ -229,10 +229,24 @@ EOF
 
 ## CI Integration
 
-The CLI returns proper exit codes for use in CI pipelines:
+The CLI returns proper exit codes for use in CI pipelines.
 
-- `0`: Success (scenario passed or validation succeeded)
-- `1`: Failure (scenario failed, validation failed, or error occurred)
+### Exit code contract
+
+These codes are stable across commands. Scripts can rely on them.
+
+| Code | Meaning | Commands |
+| --- | --- | --- |
+| `0` | Success: input valid, run passed, reports equal, or help/version shown | all |
+| `1` | Failure: invalid input or arguments, failed step or assertion, network/execution error, or run timeout | all |
+| `2` | Reports differ (both reports were valid) | `report compare` |
+| `130` | Interrupted by SIGINT | `run`, `run-suite` |
+| `143` | Terminated by SIGTERM | `run`, `run-suite` |
+
+With `--output json`, argument errors are written to `stderr` as
+`{"error": {"code": "INVALID_ARGUMENT", "message": "..."}}` and still exit `1`.
+Command results stay on `stdout`, so a nonzero exit never mixes error text into
+the JSON result.
 
 ### GitHub Actions Example
 
@@ -278,7 +292,11 @@ Lists all bundled scenarios available in ESURE.
 
 **Options:**
 
-- `--output json`: Output in JSON format
+- `--search <term>`: Filter by ID, name, or description (case-insensitive)
+- `--sort id`: Sort by scenario ID
+- `--output json`: Output a stable JSON envelope containing `filters` (`search` and `sort`) and `scenarios`, sorted by ID
+
+For example, `esure list --search payment --output json` reports the trimmed search term and ID sort in `filters`, alongside the matching scenario records.
 
 ### `esure validate <file>`
 
@@ -326,6 +344,9 @@ Executes a scenario on Stellar Testnet.
 **Options:**
 - `--output, -o json`: Output execution report in JSON format
 - `--timeout-ms <ms>`: Overall run timeout in milliseconds (default: 120000)
+- `--report-file <path>`: Write a JSON run report artifact
+- `--junit <path>`: Write a JUnit XML artifact (alias: `--junit-file <path>`)
+- `--overwrite`: Allow overwriting existing report or JUnit artifact files
 - `--ascii`: Use ASCII status markers (PASS/FAIL) instead of Unicode glyphs
 
 **Exit codes:**
@@ -348,7 +369,8 @@ Runs multiple scenarios sequentially. Targets can be bundled scenario IDs or pat
 - `--fail-fast`: Stop after first failure
 - `--output json`: Output in JSON format
 - `--report-file <path>`: Write a JSON suite report artifact
-- `--junit <path>`: Write a JUnit XML artifact
+- `--junit <path>`: Write a JUnit XML artifact (alias: `--junit-file <path>`)
+- `--overwrite`: Allow overwriting existing report or JUnit artifact files
 
 **JSON output** includes planned versus executed counts and explicit `skipped` records for scenarios not run due to `--fail-fast`:
 
@@ -369,7 +391,7 @@ Runs multiple scenarios sequentially. Targets can be bundled scenario IDs or pat
 }
 ```
 
-JUnit XML output represents unexecuted scenarios as `<testcase ...><skipped/></testcase>` so CI systems report them as skipped rather than missing.
+JUnit XML output represents unexecuted scenarios as `<testcase ...><skipped/></testcase>` so CI systems report them as skipped rather than missing. See [JUnit XML Output](../esure-docs/CI_INTEGRATION.md#junit-xml-output) for full element mapping, duration semantics, sanitized examples, and CI consumer differences.
 
 **Examples:**
 
@@ -419,6 +441,17 @@ esure completions powershell | Out-File -Encoding UTF8 "$HOME\Documents\PowerShe
 esure completions powershell | Invoke-Expression
 ```
 
+PowerShell completion is bounded to bundled scenario IDs and the CLI command
+surface. To remove a permanent profile completion, remove the generated
+`.ps1` line and block from `$PROFILE`, then start a new PowerShell session:
+
+```powershell
+Remove-Item "$HOME\Documents\PowerShell\esure_completions.ps1" -ErrorAction SilentlyContinue
+```
+
+Also remove the corresponding `. "$HOME\Documents\PowerShell\esure_completions.ps1"`
+line from `$PROFILE` if it was added manually.
+
 PowerShell completion uses `Register-ArgumentCompleter` with native command support. All command names and option flags are single-quoted so names containing hyphens (e.g. `--fail-fast`, `--report-file`) work correctly without word-splitting. File path completion for `run`, `validate`, and `init` automatically quotes paths that contain spaces.
 
 Completion snapshots for all four shells are stored in `snapshots/` and can be regenerated with:
@@ -437,7 +470,24 @@ the backend package, and a supported Node.js version.
 esure doctor
 ```
 
-Exit code is `0` when all checks pass, `1` otherwise.
+Exit code is `0` for pass, `1` for warning, and `2` for failure. With
+`--output json`, the result is a stable envelope:
+
+```json
+{
+  "status": "pass",
+  "ok": true,
+  "exitCode": 0,
+  "checks": [
+    { "id": "node", "label": "Node.js >= 20", "status": "pass", "detail": "v20.0.0" },
+    { "id": "compiled-cli", "label": "Compiled CLI artifact (dist/cli.js)", "status": "pass" },
+    { "id": "backend-package", "label": "@esure/backend package", "status": "pass" }
+  ]
+}
+```
+
+No environment variables or secrets are included. Warnings do not mix human
+error text into JSON output.
 
 ## Examples
 
@@ -496,6 +546,12 @@ Result: PASSED
   }
 }
 ```
+
+### JUnit XML output (`--junit <path>`)
+
+Both `run` and `run-suite` can emit a JUnit XML artifact via `--junit <path>` (alias `--junit-file <path>`), independent of console `--output` mode. Each scenario maps to one `<testsuite>`, each step and assertion maps to one `<testcase>` with fixed `time="0"`, failed steps and assertions emit `<failure>`, execution-level errors emit a synthetic `<error type="ExecutionError">`, and `--fail-fast` unexecuted scenarios emit `<skipped/>`.
+
+See the [CI Integration Guide — JUnit XML Output](../esure-docs/CI_INTEGRATION.md#junit-xml-output) for the full element mapping table, duration semantics, sanitized XML examples, and CI consumer differences (GitHub Actions, GitLab CI, Jenkins, CircleCI, and Azure Pipelines).
 
 ## Development
 

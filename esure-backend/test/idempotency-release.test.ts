@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { IdempotencyStore } from "../src/idempotency-store.js";
+import { isRetrySafeRunStartError, RunCapacityError, RunDrainingError, RunTimeoutError } from "../src/errors.js";
 
 /**
  * Issue #215 — Idempotency retries after transient producer rejection.
@@ -44,25 +45,22 @@ describe("IdempotencyStore.release (issue #215)", () => {
   });
 
   it("transient failure followed by a successful same-key retry does not duplicate execution", async () => {
-    const store = new IdempotencyStore<string>(100, 86_400_000);
+    const store = new IdempotencyStore<string>(100, 86_400_000, Date.now, isRetrySafeRunStartError);
     const key = "retry-key";
     const fp = "fingerprint";
     let callCount = 0;
 
-    // First attempt: producer rejects (simulating RunCapacityError)
+    expect(isRetrySafeRunStartError(new RunDrainingError())).toBe(true);
+
     const first = store.insert(key, fp, (async () => {
       callCount += 1;
-      throw new Error("capacity exceeded");
+      throw new RunCapacityError();
     })());
     expect(first.status).toBe("created");
 
-    // Await and expect rejection
-    await expect(first.status === "created" ? first.entry.result : Promise.resolve("")).rejects.toThrow("capacity exceeded");
+    await expect(first.status === "created" ? first.entry.result : Promise.resolve("")).rejects.toBeInstanceOf(RunCapacityError);
+    expect(store.size).toBe(0);
 
-    // Caller notices the failure and releases the key
-    store.release(key);
-
-    // Second attempt: producer succeeds
     const second = store.insert(key, fp, (async () => {
       callCount += 1;
       return "run-id-123";
@@ -73,6 +71,22 @@ describe("IdempotencyStore.release (issue #215)", () => {
 
     // Producer was called exactly twice (once for each attempt), not deduplicated
     expect(callCount).toBe(2);
+  });
+
+  it("retains failures that occur after admission for same-key replay", async () => {
+    const store = new IdempotencyStore<string>(100, 86_400_000, Date.now, isRetrySafeRunStartError);
+    const first = store.insert("admitted-key", "fingerprint", async () => {
+      throw new RunTimeoutError(1_000);
+    });
+    expect(first.status).toBe("created");
+    if (first.status !== "created") throw new Error("Expected a newly created entry");
+    await expect(first.entry.result).rejects.toBeInstanceOf(RunTimeoutError);
+    expect(store.size).toBe(1);
+
+    const replay = store.insert("admitted-key", "fingerprint", async () => "unexpected new result");
+    expect(replay.status).toBe("existing");
+    if (replay.status !== "existing") throw new Error("Expected the original entry to be retained");
+    await expect(replay.entry.result).rejects.toBeInstanceOf(RunTimeoutError);
   });
 
   it("existing results are not affected by release() on a different key", async () => {

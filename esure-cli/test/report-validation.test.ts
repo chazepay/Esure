@@ -1,3 +1,5 @@
+import { execFile, spawn } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -59,6 +61,37 @@ describe("CLI offline report validation (#156)", () => {
       cwd: tempDir,
     });
   }
+
+  async function validateStdin(contents: string, format: string) {
+    return new Promise<{ code: number; stdout: string; stderr: string }>((resolveResult, reject) => {
+      const child = spawn(process.execPath, [cliPath, "report", "validate", "--stdin", "--format", format], { cwd: tempDir });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+      child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+      child.on("error", reject);
+      child.on("close", (code) => resolveResult({ code: code ?? 1, stdout, stderr }));
+      child.stdin.end(contents);
+    });
+  }
+
+  it("validates a JSON report piped through stdin with machine-readable output", async () => {
+    const result = await validateStdin(JSON.stringify(validReport), "json");
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ valid: true, reportId: "run-123", scenarioId: "xlm-payment", status: "passed" });
+  });
+
+  it("reports malformed stdin input as JSON", async () => {
+    const result = await validateStdin("{", "json");
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stderr)).toMatchObject({ valid: false, error: "invalid JSON report input" });
+  });
+
+  it("rejects stdin larger than 5 MiB before parsing", async () => {
+    const result = await validateStdin(`${JSON.stringify(validReport)}${" ".repeat(5 * 1024 * 1024)}`, "json");
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stderr).error).toContain("exceeds 5242880 bytes");
+  });
 
   it("accepts a valid report offline and preserves decimal-string values", async () => {
     const { stdout } = await validateFile("valid.json", JSON.stringify(validReport), "json");

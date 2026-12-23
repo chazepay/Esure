@@ -338,6 +338,51 @@ describe("Issue #72 — Idempotency-Key header for POST /api/v1/runs", () => {
     expect(conflict.json().error.code).toBe("IDEMPOTENCY_CONFLICT");
   });
 
+  it("allows same-key retry after run capacity rejects the start before admission", async () => {
+    let releaseFirst!: (result: LedgerExecution) => void;
+    let firstExecution = true;
+    const ledger: LedgerGateway = {
+      execute: vi.fn((_scenario: Scenario) => {
+        if (firstExecution) {
+          firstExecution = false;
+          return new Promise<LedgerExecution>((resolve) => { releaseFirst = resolve; });
+        }
+        return Promise.resolve({ steps: [], assertions: [] });
+      }),
+    };
+    const app = createApp({ maxConcurrentRuns: 1 }, ledger);
+    const payload = { scenarioId: "xlm-payment" };
+    const first = await app.inject({ method: "POST", url: "/api/v1/runs", payload });
+    expect(first.statusCode).toBe(202);
+    await vi.waitFor(() => expect(ledger.execute).toHaveBeenCalledTimes(1));
+
+    const key = "retry-after-capacity";
+    const rejected = await app.inject({
+      method: "POST",
+      url: "/api/v1/runs",
+      payload,
+      headers: { "idempotency-key": key },
+    });
+    expect(rejected.statusCode).toBe(503);
+    expect(rejected.json().error.code).toBe("RUNNER_AT_CAPACITY");
+
+    releaseFirst({ steps: [], assertions: [] });
+    await vi.waitFor(async () => {
+      const report = await app.inject({ method: "GET", url: `/api/v1/runs/${first.json().id}` });
+      expect(report.json().status).toBe("passed");
+    });
+
+    const retry = await app.inject({
+      method: "POST",
+      url: "/api/v1/runs",
+      payload,
+      headers: { "idempotency-key": key },
+    });
+    expect(retry.statusCode).toBe(202);
+    expect(retry.json().id).not.toBe(first.json().id);
+    await vi.waitFor(() => expect(ledger.execute).toHaveBeenCalledTimes(2));
+  });
+
   it("does not deduplicate when no Idempotency-Key header is provided", async () => {
     const app = createApp();
     const payload = { scenarioId: "xlm-payment" };

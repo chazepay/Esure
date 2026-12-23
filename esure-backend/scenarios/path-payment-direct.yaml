@@ -2,7 +2,7 @@ schemaVersion: 1
 id: path-payment-direct
 version: 1
 name: Direct strict-receive path payment
-description: Convert XLM to test-issued USDC across a single direct orderbook offer with an empty intermediate path and verify the exact delivered destination balance.
+description: Convert XLM to test-issued USDC across a single direct orderbook offer with an empty intermediate path and verify the exact delivered destination balance and the sender's fee-aware XLM spend.
 network: testnet
 accounts:
   - id: sender
@@ -65,4 +65,15 @@ assertions:
   - type: stepSucceeded
     step: pay-usdc-direct
   - type: transactionConfirmed
+    step: pay-usdc-direct
+  - type: balanceChangedBy
+    account: recipient
+    asset: usdc
+    amount: "5"
+  # The sender only signs the path payment, so its native delta is exactly the
+  # 5 XLM sourced at price 1 plus that transaction's confirmed fee.
+  - type: feeAwareNativeBalanceDelta
+    account: sender
+    asset: xlm
+    amount: "-5"
     step: pay-usdc-direct

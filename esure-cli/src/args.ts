@@ -49,6 +49,8 @@ export type ParsedArgs =
   | { command: "validate-directory"; dirPath: string; options: CommonOptions }
   | { command: "run"; target: string; isExplicitFile: boolean; options: RunOptions; failFast: boolean }
   | { command: "run-suite"; ids: string[]; options: RunOptions; failFast: boolean }
+  /** run-suite with a suite file: entries are pre-resolved by suite-schema loader */
+  | { command: "run-suite-file"; suiteFile: string; options: RunOptions; failFast: boolean }
   | { command: "completions"; shell: string }
   | { command: "doctor"; options: CommonOptions }
   | { command: "unknown"; name: string; options: CommonOptions }
@@ -79,6 +81,7 @@ export function parseCliArgs(argv: string[] = process.argv.slice(2)): ParsedArgs
         stdin: { type: "boolean" },
         format: { type: "string" },
         file: { type: "string" },
+        "suite-file": { type: "string" },
         ascii: { type: "boolean" },
         "timeout-ms": { type: "string" },
         "report-file": { type: "string" },
@@ -286,11 +289,37 @@ export function parseCliArgs(argv: string[] = process.argv.slice(2)): ParsedArgs
       if (typeof runOpts === "object" && "error" in runOpts) {
         return { command: "arg-error", message: runOpts.error, usageHint: "", options: common };
       }
+      // --suite-file <path>: load entries from a suite definition file
+      const suiteFileFlag = typeof values["suite-file"] === "string" ? values["suite-file"] : undefined;
+      if (suiteFileFlag !== undefined) {
+        if (args.length > 0) {
+          return {
+            command: "arg-error",
+            message: "Cannot specify both --suite-file and positional scenario IDs",
+            usageHint: "Usage: esure run-suite --suite-file <file>  OR  esure run-suite <id> [<id>...]",
+            options: common,
+          };
+        }
+        if (!suiteFileFlag.trim()) {
+          return {
+            command: "arg-error",
+            message: "Missing file path for --suite-file",
+            usageHint: "Usage: esure run-suite --suite-file <file>",
+            options: common,
+          };
+        }
+        return {
+          command: "run-suite-file",
+          suiteFile: suiteFileFlag,
+          options: runOpts,
+          failFast: Boolean(values["fail-fast"]),
+        };
+      }
       if (args.length === 0) {
         return {
           command: "arg-error",
           message: "Missing scenario IDs",
-          usageHint: "Usage: esure run-suite <id> [<id>...]",
+          usageHint: "Usage: esure run-suite <id> [<id>...]  OR  esure run-suite --suite-file <file>",
           options: common,
         };
       }

@@ -255,7 +255,10 @@ describe("CLI commands", () => {
 
   it("lists scenarios as JSON", async () => {
     expect(await invokeCli("list", "--output", "json")).toBe(0);
-    expect(JSON.parse(stdout.join("\n"))).toEqual({ scenarios: catalog });
+    expect(JSON.parse(stdout.join("\n"))).toEqual({
+      filters: { search: null, sort: "id" },
+      scenarios: catalog,
+    });
   });
 
   it.each(["human", "json"])("reports registry errors in %s format", async (format) => {
@@ -274,8 +277,20 @@ describe("CLI commands", () => {
     mocks.list.mockReturnValue(multiCatalog);
     expect(await invokeCli("list", "--search", "XLM", "--output", "json")).toBe(0);
     const result = JSON.parse(stdout.join("\n"));
+    expect(result.filters).toEqual({ search: "XLM", sort: "id" });
     expect(result.scenarios).toHaveLength(1);
     expect(result.scenarios[0].id).toBe("xlm-payment");
+  });
+
+  it("reports combined list filters and returns sorted JSON scenarios", async () => {
+    mocks.list.mockReturnValue(multiCatalog);
+    expect(await invokeCli("list", "--search", "payment", "--sort", "id", "--output", "json")).toBe(0);
+    const result = JSON.parse(stdout.join("\n"));
+    expect(result.filters).toEqual({ search: "payment", sort: "id" });
+    expect(result.scenarios.map((entry: { id: string }) => entry.id)).toEqual([
+      "issued-asset-payment",
+      "xlm-payment",
+    ]);
   });
 
   it("trims whitespace in the search term", async () => {
@@ -290,6 +305,7 @@ describe("CLI commands", () => {
     mocks.list.mockReturnValue(multiCatalog);
     expect(await invokeCli("list", "--search", "zzz-no-match", "--output", "json")).toBe(0);
     const result = JSON.parse(stdout.join("\n"));
+    expect(result.filters).toEqual({ search: "zzz-no-match", sort: "id" });
     expect(result.scenarios).toEqual([]);
   });
 
@@ -1290,6 +1306,18 @@ describe("#68 ASCII status markers", () => {
     expect(out).toContain("doctor");
   });
 
+  it("doctor emits a stable secret-free JSON report", async () => {
+    expect(await invokeCli("doctor", "--output", "json")).toBeGreaterThanOrEqual(0);
+    const report = JSON.parse(stdout.join("\n"));
+    expect(report).toEqual(expect.objectContaining({
+      status: expect.stringMatching(/^(pass|warning|fail)$/),
+      ok: expect.any(Boolean),
+      exitCode: expect.any(Number),
+      checks: expect.any(Array),
+    }));
+    expect(stdout.join("\n")).not.toMatch(/DATABASE_|SECRET|PASSWORD|TOKEN/);
+  });
+
   it("completions rejects an unsupported shell", async () => {
     expect(await invokeCli("completions", "tcsh")).toBe(1);
     const err = stderr.join("\n");
@@ -1578,3 +1606,83 @@ describe("#57 derive --version from package metadata", () => {
   });
 });
 
+
+// ─────────────────────────────────────────────────────────────────────────────
+// #494 — Exit code contract (esure-cli/README.md "Exit code contract")
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("#494 exit code contract", () => {
+  beforeEach(() => {
+    stdout = [];
+    stderr = [];
+    originalArgv = process.argv;
+    originalExitCode = process.exitCode;
+    process.exitCode = undefined;
+    vi.spyOn(console, "log").mockImplementation((...values: unknown[]) => {
+      stdout.push(values.join(" "));
+    });
+    vi.spyOn(console, "error").mockImplementation((...values: unknown[]) => {
+      stderr.push(values.join(" "));
+    });
+    mocks.list.mockReturnValue(catalog);
+    mocks.find.mockImplementation((id: string) => id === scenario.id ? structuredClone(scenario) : undefined);
+    mocks.createRegistry.mockReturnValue({ list: mocks.list, find: mocks.find });
+    mocks.execute.mockResolvedValue(passedExecution);
+    mocks.readFile.mockReset();
+    mocks.stat.mockReset();
+    mocks.stat.mockResolvedValue({ size: 100 });
+    mocks.fsStatSync.mockReturnValue({ size: 100 });
+  });
+
+  afterEach(() => {
+    process.argv = originalArgv;
+    process.exitCode = originalExitCode;
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ["help", ["--help"]],
+    ["version", ["--version"]],
+    ["list", ["list"]],
+  ])("returns 0 for %s", async (_name, args) => {
+    expect(await invokeCli(...args)).toBe(0);
+  });
+
+  it("returns 0 for a valid scenario and 1 for an invalid one", async () => {
+    await withFile(validJson);
+    expect(await invokeCli("validate", "scenario.json")).toBe(0);
+    process.exitCode = undefined;
+    await withFile("{");
+    expect(await invokeCli("validate", "scenario.json")).toBe(1);
+  });
+
+  it("returns 0 for a passed run and 1 for a failed run", async () => {
+    expect(await invokeCli("run", scenario.id)).toBe(0);
+    process.exitCode = undefined;
+    mocks.execute.mockResolvedValue({
+      ...passedExecution,
+      assertions: [{ ...passedExecution.assertions[0], status: "failed", actual: false }],
+    });
+    expect(await invokeCli("run", scenario.id)).toBe(1);
+  });
+
+  it("returns 2 only when two valid reports differ", async () => {
+    mocks.readFile.mockResolvedValueOnce(JSON.stringify(runReport));
+    mocks.readFile.mockResolvedValueOnce(JSON.stringify({ ...runReport, id: "run-b", status: "failed" }));
+    expect(await invokeCli("report", "compare", "left.json", "right.json")).toBe(2);
+    process.exitCode = undefined;
+    mocks.readFile.mockResolvedValueOnce("{");
+    mocks.readFile.mockResolvedValueOnce(JSON.stringify(runReport));
+    expect(await invokeCli("report", "compare", "left.json", "right.json")).toBe(1);
+  });
+
+  it.each([
+    ["unknown command", ["bogus"]],
+    ["missing run target", ["run"]],
+    ["incomplete report compare", ["report", "compare", "left.json"]],
+  ])("returns 1 with a JSON INVALID_ARGUMENT envelope for %s", async (_name, args) => {
+    expect(await invokeCli(...args, "--output", "json")).toBe(1);
+    expect(stdout).toEqual([]);
+    expect(JSON.parse(stderr[0])).toEqual({ error: { code: "INVALID_ARGUMENT", message: expect.any(String) } });
+  });
+});

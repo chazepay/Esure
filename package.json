@@ -4,11 +4,9 @@
   "private": true,
   "description": "Esure: Test with confidence. Build on Stellar.",
   "scripts": {
-    "check": "npm run check --workspace=esure-backend && npm run check --workspace=esure-frontend && npm run check --workspace=esure-cli",
-    "stack": "concurrently \"npm run dev --workspace=esure-backend\" \"npm run dev --workspace=esure-frontend\""
-  },
-  "devDependencies": {
-    "concurrently": "^8.2.0"
+    "check": "npm run test:release-archive && npm run check --workspace=esure-backend && npm run check --workspace=esure-frontend && npm run check --workspace=esure-cli",
+    "release:archive": "node scripts/create-release-archive.mjs",
+    "test:release-archive": "node --test scripts/release-archive.test.mjs"
   },
   "workspaces": [
     "esure-backend",

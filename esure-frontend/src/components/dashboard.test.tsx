@@ -1,7 +1,6 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, waitFor, cleanup, act, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
-import { Dashboard, filterScenario } from "./dashboard";
+import { render, screen, fireEvent, waitFor, cleanup, act } from "@testing-library/react";
+import { Dashboard, RunView, filterScenario } from "./dashboard";
 import * as api from "@/lib/api";
 import { type RunReport } from "@/lib/api";
 import { FAVORITES_STORAGE_KEY } from "@/lib/favorites";
@@ -56,46 +55,13 @@ const mockRun: RunReport = {
   summary: { stepsPassed: 0, stepsFailed: 0, assertionsPassed: 0, assertionsFailed: 0 },
 };
 
-const mixedOutcomeRun: RunReport = {
-  ...mockRun,
-  status: "failed",
-  steps: [
-    { id: "create-account", type: "create_account", status: "passed", message: "PASSING STEP MESSAGE" },
-    { id: "send-payment", type: "payment", status: "failed", message: "FAILING STEP MESSAGE" },
-  ],
-  assertions: [
-    { type: "balance", status: "passed", expected: "100", actual: "100", message: "PASSING ASSERTION MESSAGE" },
-    { type: "payment", status: "failed", expected: "50", actual: "0", message: "FAILING ASSERTION MESSAGE" },
-  ],
-  summary: { stepsPassed: 1, stepsFailed: 1, assertionsPassed: 1, assertionsFailed: 1 },
-};
-
-const allPassRun: RunReport = {
-  ...mockRun,
-  steps: [{ id: "create-account", type: "create_account", status: "passed", message: "ALL PASS STEP MESSAGE" }],
-  assertions: [{ type: "balance", status: "passed", expected: "100", actual: "100", message: "ALL PASS ASSERTION MESSAGE" }],
-  summary: { stepsPassed: 1, stepsFailed: 0, assertionsPassed: 1, assertionsFailed: 0 },
-};
-
-const timedOutRun: RunReport = {
-  ...allPassRun,
-  status: "failed",
-  error: {
-    code: "RUN_TIMEOUT",
-    message: "The run exceeded its time limit.",
-    category: "timeout",
-    retryable: false,
-  },
-};
-
-function changeDocumentVisibility(state: "visible" | "hidden") {
-  Object.defineProperty(document, "visibilityState", { configurable: true, value: state });
-  document.dispatchEvent(new Event("visibilitychange"));
-}
-
-function changeConnectionState(online: boolean) {
-  Object.defineProperty(navigator, "onLine", { configurable: true, value: online });
-  window.dispatchEvent(new Event(online ? "online" : "offline"));
+function mockScenarioDetails() {
+  vi.spyOn(api, "getScenario").mockResolvedValue({
+    id: "xlm-payment",
+    version: 1,
+    steps: [],
+    assertions: [],
+  });
 }
 
 describe("filterScenario helper", () => {
@@ -131,10 +97,98 @@ describe("filterScenario helper", () => {
   });
 });
 
+describe("assertion evidence comparison", () => {
+  it("matches reordered assertions by type and validated subject references", () => {
+    const recipient: api.AssertionResult = {
+      type: "accountExists",
+      status: "passed",
+      expected: true,
+      actual: true,
+      message: "Recipient exists.",
+      subject: { account: "recipient" },
+    };
+    const issuer: api.AssertionResult = {
+      type: "accountExists",
+      status: "passed",
+      expected: true,
+      actual: true,
+      message: "Issuer exists.",
+      subject: { account: "issuer" },
+    };
+    const previous = [recipient, issuer];
+    const reordered = [issuer, recipient];
+
+    expect(api.findMatchingAssertion(previous, reordered[0], 0, reordered)).toBe(issuer);
+    expect(api.findMatchingAssertion(previous, reordered[1], 1, reordered)).toBe(recipient);
+  });
+
+  it("keeps type-occurrence fallback for old reports without subject references", () => {
+    const previous = [
+      { type: "accountExists", status: "passed" as const, expected: true, actual: true, message: "Old first." },
+      { type: "accountExists", status: "failed" as const, expected: true, actual: false, message: "Old second." },
+    ];
+    const current = [
+      { type: "accountExists", status: "failed" as const, expected: true, actual: false, message: "New first." },
+      { type: "accountExists", status: "passed" as const, expected: true, actual: true, message: "New second." },
+    ];
+
+    expect(api.findMatchingAssertion(previous, current[0], 0, current)).toBe(previous[0]);
+    expect(api.findMatchingAssertion(previous, current[1], 1, current)).toBe(previous[1]);
+  });
+
+  it("compares nested JSON deterministically regardless of object key order", () => {
+    const left = { beta: 2, alpha: { z: true, a: "100.0000000" } } as api.JsonValue;
+    const right = { alpha: { a: "100.0000000", z: true }, beta: 2 } as api.JsonValue;
+
+    expect(api.jsonValuesEqual(left, right)).toBe(true);
+    expect(api.deterministicJsonString(left)).toBe(
+      '{"alpha":{"a":"100.0000000","z":true},"beta":2}',
+    );
+  });
+
+  it("reports equal status with changed expected and actual evidence separately", () => {
+    const previous: api.AssertionResult = {
+      type: "balanceEquals",
+      status: "passed",
+      expected: { balance: "100", nested: { b: 2, a: 1 } },
+      actual: { balance: "99", nested: { b: 2, a: 1 } },
+      message: "Balance matched.",
+    };
+    const current: api.AssertionResult = {
+      type: "balanceEquals",
+      status: "passed",
+      expected: { balance: "101", nested: { b: 2, a: 1 } },
+      actual: { balance: "100", nested: { b: 2, a: 1 } },
+      message: "Balance matched.",
+    };
+
+    expect(api.compareAssertionEvidence(previous, current)).toEqual({
+      statusChanged: false,
+      expectedChanged: true,
+      actualChanged: true,
+      changed: true,
+    });
+
+    const previousRun: RunReport = {
+      ...mockRun,
+      assertions: [previous],
+    };
+    const currentRun: RunReport = {
+      ...mockRun,
+      assertions: [current],
+    };
+    const { container } = render(<RunView run={currentRun} previousRun={previousRun} />);
+
+    expect(container.querySelectorAll(".assertion-evidence-changed")).toHaveLength(2);
+    expect(container.querySelector(".assertion-status")?.textContent).toBe("Status: passed");
+  });
+});
+
 describe("Dashboard component scenario filtering", () => {
   beforeEach(() => {
-    window.localStorage.clear();
+    mockSearchParams = new URLSearchParams();
     vi.spyOn(api, "listScenarios").mockResolvedValue(mockScenarios);
+    mockScenarioDetails();
   });
 
   afterEach(() => {
@@ -333,88 +387,166 @@ describe("Dashboard component scenario filtering", () => {
 
     expect(screen.getByText("00 AVAILABLE")).toBeDefined();
     expect(screen.getByText("No scenarios found")).toBeDefined();
-    expect(screen.getAllByRole("status").length).toBeGreaterThan(0);
+    expect(screen.getByRole("status", { name: "No matching Testnet scenarios" })).toBeDefined();
+    expect(screen.getByText(/No Testnet scenarios match "Expected Failure"/)).toBeDefined();
+
+    const clearButton = screen.getByRole("button", { name: "Clear scenario filter: Expected Failure" });
+    expect(clearButton).toBeDefined();
+  });
+
+  it("clears the active filter and preserves unrelated URL parameters", async () => {
+    mockSearchParams = new URLSearchParams("?category=expected-failure&runId=run-456&view=compact");
+    vi.spyOn(api, "listScenarios").mockResolvedValue([mockScenarios[0]]);
+    vi.spyOn(api, "getRun").mockResolvedValue({ ...mockRun, id: "run-456" });
+
+    render(<Dashboard />);
+
+    const clearButton = await screen.findByRole("button", { name: "Clear scenario filter: Expected Failure" });
+    expect(clearButton.tabIndex).toBe(0);
+    fireEvent.click(clearButton);
+
+    expect(screen.getByText("01 AVAILABLE")).toBeDefined();
+    expect(screen.queryByText("No scenarios found")).toBeNull();
+    expect(mockReplace).toHaveBeenCalledWith("/dashboard?runId=run-456&view=compact", { scroll: false });
+  });
+
+  it("shows collapsible, read-only scenario details without changing amount precision", async () => {
+    vi.spyOn(api, "getScenario").mockResolvedValue({
+      id: "xlm-payment",
+      version: 1,
+      steps: [
+        { id: "send-payment", type: "payment", from: "sender", to: "recipient", asset: "xlm", amount: "12.3400000" },
+      ],
+      assertions: [
+        { type: "balanceEquals", account: "recipient", asset: "xlm", amount: "12.3400000" },
+      ],
+    });
+
+    const { container } = render(<Dashboard />);
+
+    await waitFor(() => expect(container.querySelectorAll("summary")).toHaveLength(2));
+    const [operationsToggle, assertionsToggle] = container.querySelectorAll("summary");
+    expect(operationsToggle).toBeDefined();
+    expect(assertionsToggle).toBeDefined();
+    expect(operationsToggle!.tagName).toBe("SUMMARY");
+    expect(operationsToggle!.tabIndex).toBe(0);
+    expect(operationsToggle!.closest("details")?.open).toBe(false);
+    expect(assertionsToggle!.closest("details")?.open).toBe(false);
+
+    fireEvent.click(operationsToggle!);
+    fireEvent.click(assertionsToggle!);
+
+    expect(screen.getByText("Send Payment")).toBeDefined();
+    expect(screen.getAllByText("12.3400000")).toHaveLength(2);
+    expect(screen.getByText("From")).toBeDefined();
+    expect(screen.getByText("Balance Equals")).toBeDefined();
+  });
+
+  it("caps preview lists at twenty items and reports when items are omitted", async () => {
+    vi.spyOn(api, "getScenario").mockResolvedValue({
+      id: "xlm-payment",
+      version: 1,
+      steps: Array.from({ length: 21 }, (_, index) => ({
+        id: `step-${index + 1}`,
+        type: "payment",
+        amount: "1",
+      })),
+      assertions: Array.from({ length: 21 }, (_, index) => ({
+        type: "accountExists",
+        account: `account-${index + 1}`,
+      })),
+    });
+
+    const { container } = render(<Dashboard />);
+
+    await waitFor(() => expect(container.querySelectorAll("summary")).toHaveLength(2));
+    const [operationsToggle, assertionsToggle] = container.querySelectorAll("summary");
+    expect(operationsToggle).toBeDefined();
+    expect(assertionsToggle).toBeDefined();
+    fireEvent.click(operationsToggle!);
+    fireEvent.click(assertionsToggle!);
+
+    expect(screen.getByText("Step 20")).toBeDefined();
+    expect(screen.queryByText("Step 21")).toBeNull();
+    expect(screen.getByText("Showing the first 20 of 21 operations.")).toBeDefined();
+    expect(screen.getByText("Showing the first 20 of 21 assertions.")).toBeDefined();
   });
 });
 
-describe("Dashboard report filtering", () => {
+describe("Dashboard filter URL synchronization", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
-    mockSearchParams = new URLSearchParams("?runId=run-123");
+    mockSearchParams = new URLSearchParams();
+    mockReplace.mockClear();
     vi.spyOn(api, "listScenarios").mockResolvedValue(mockScenarios);
+    vi.useFakeTimers();
   });
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     vi.restoreAllMocks();
     mockSearchParams = new URLSearchParams();
   });
 
-  it("filters mixed step and assertion outcomes without changing run totals", async () => {
-    vi.spyOn(api, "getRun").mockResolvedValue(mixedOutcomeRun);
-
+  it("filters immediately and debounces URL replacement", async () => {
     render(<Dashboard />);
-    await screen.findByText("PASSING STEP MESSAGE");
-    const reportFilters = within(screen.getByRole("group", { name: "Report filter" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
 
-    fireEvent.click(reportFilters.getByRole("button", { name: "Failed" }));
+    const xlmTab = screen.getByRole("tab", { name: "XLM" });
+    fireEvent.click(xlmTab);
+    expect(xlmTab.getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("01 AVAILABLE")).toBeDefined();
+    expect(mockReplace).not.toHaveBeenCalled();
 
-    expect(reportFilters.getByRole("button", { name: "Failed" }).getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getByText("PASSING STEP MESSAGE").closest(".report-row")).toHaveAttribute("hidden");
-    expect(screen.getByText("PASSING ASSERTION MESSAGE").closest(".report-row")).toHaveAttribute("hidden");
-    expect(screen.getByText("FAILING STEP MESSAGE")).toBeDefined();
-    expect(screen.getByText("FAILING ASSERTION MESSAGE")).toBeDefined();
-    expect(screen.getByText("Steps passed").parentElement?.querySelector("dd")?.textContent).toBe("1");
-    expect(screen.getByText("Steps failed").parentElement?.querySelector("dd")?.textContent).toBe("1");
-    expect(screen.getByText("Assertions passed").parentElement?.querySelector("dd")?.textContent).toBe("1");
-    expect(screen.getByText("Assertions failed").parentElement?.querySelector("dd")?.textContent).toBe("1");
+    act(() => vi.advanceTimersByTime(299));
+    expect(mockReplace).not.toHaveBeenCalled();
+
+    act(() => vi.advanceTimersByTime(1));
+    expect(mockReplace).toHaveBeenCalledWith("/dashboard?filter=xlm", { scroll: false });
   });
 
-  it("shows a distinct empty state when an all-pass report has no failed checks", async () => {
-    vi.spyOn(api, "getRun").mockResolvedValue(allPassRun);
+  it("follows back and forward filter navigation and cancels a pending URL write", async () => {
+    const { rerender } = render(<Dashboard />);
+    await act(async () => {
+      await Promise.resolve();
+    });
 
-    render(<Dashboard />);
-    await screen.findByText("ALL PASS STEP MESSAGE");
-    const reportFilters = within(screen.getByRole("group", { name: "Report filter" }));
-    fireEvent.click(reportFilters.getByRole("button", { name: "Failed" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Expected Failure" }));
+    expect(screen.getByText("01 AVAILABLE")).toBeDefined();
 
-    expect(screen.getByText("No failed checks")).toBeDefined();
-    expect(screen.getByText("No steps or assertions are currently marked as failed.")).toBeDefined();
-    expect(screen.getByText("ALL PASS STEP MESSAGE").closest(".report-row")).toHaveAttribute("hidden");
-    expect(screen.getByText("ALL PASS ASSERTION MESSAGE").closest(".report-row")).toHaveAttribute("hidden");
+    mockSearchParams = new URLSearchParams("?filter=xlm");
+    rerender(<Dashboard />);
+    expect(screen.getByRole("tab", { name: "XLM" }).getAttribute("aria-selected")).toBe("true");
+
+    mockSearchParams = new URLSearchParams("?filter=issued-asset");
+    rerender(<Dashboard />);
+    expect(screen.getByRole("tab", { name: "Issued Asset" }).getAttribute("aria-selected")).toBe("true");
+
+    act(() => vi.advanceTimersByTime(300));
+    expect(mockReplace).not.toHaveBeenCalled();
   });
 
-  it("keeps run-level timeout errors visible with no failed rows", async () => {
-    vi.spyOn(api, "getRun").mockResolvedValue(timedOutRun);
+  it("cancels a pending URL write on unmount", async () => {
+    const { unmount } = render(<Dashboard />);
+    await act(async () => {
+      await Promise.resolve();
+    });
 
-    render(<Dashboard />);
-    await screen.findByText("RUN_TIMEOUT");
-    expect(screen.getByText("ALL PASS STEP MESSAGE")).toBeDefined();
-    const reportFilters = within(screen.getByRole("group", { name: "Report filter" }));
-    fireEvent.click(reportFilters.getByRole("button", { name: "Failed" }));
+    fireEvent.click(screen.getByRole("tab", { name: "XLM" }));
+    unmount();
 
-    expect(screen.getByText("No failed checks")).toBeDefined();
-    expect(screen.getByText("The run timed out before any step or assertion was marked as failed.")).toBeDefined();
-    expect(screen.getByText("RUN_TIMEOUT")).toBeDefined();
-    expect(screen.getByText("The run exceeded its time limit.")).toBeDefined();
-    expect(screen.getByText("ALL PASS STEP MESSAGE").closest(".report-row")).toHaveAttribute("hidden");
-  });
-
-  it("opens the browser print flow for a terminal report", async () => {
-    const printMock = vi.spyOn(window, "print").mockImplementation(() => undefined);
-    vi.spyOn(api, "getRun").mockResolvedValue(mixedOutcomeRun);
-
-    render(<Dashboard />);
-    await screen.findByText("FAILING STEP MESSAGE");
-    fireEvent.click(screen.getByRole("button", { name: "Print report" }));
-
-    expect(printMock).toHaveBeenCalledOnce();
+    act(() => vi.advanceTimersByTime(300));
+    expect(mockReplace).not.toHaveBeenCalled();
   });
 });
 
 describe("Dashboard component catalogue loading and retry", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    mockScenarioDetails();
   });
 
   afterEach(() => {
@@ -473,7 +605,7 @@ describe("Dashboard component catalogue loading and retry", () => {
     
     await waitFor(() => {
       expect(screen.getByText("No scenarios found")).toBeDefined();
-      expect(screen.getByText("No scenarios match the selected filter (\"All\").")).toBeDefined();
+      expect(screen.getByText(/No Testnet scenarios match "All"/)).toBeDefined();
       expect(screen.queryByText("Couldn't load scenarios")).toBeNull();
     });
   });
@@ -491,6 +623,7 @@ describe("Dashboard URL Restoration", () => {
     vi.restoreAllMocks();
     mockSearchParams = new URLSearchParams();
     vi.spyOn(api, "listScenarios").mockResolvedValue([mockScenarios[0]]);
+    mockScenarioDetails();
   });
 
   afterEach(() => {
@@ -538,6 +671,128 @@ describe("Dashboard URL Restoration", () => {
     expect(startRunMock).not.toHaveBeenCalled(); // Absense of POST request on restore
   });
 
+  it("displays large charged fees exactly in stroops", async () => {
+    mockSearchParams = new URLSearchParams("?runId=run-fee");
+    vi.spyOn(api, "getRun").mockResolvedValue({
+      ...mockRun,
+      id: "run-fee",
+      feeCharged: "9007199254740993",
+    });
+
+    render(<Dashboard />);
+
+    expect(await screen.findByText("FEE CHARGED")).toBeDefined();
+    expect(screen.getByText("9007199254740993 stroops")).toBeDefined();
+  });
+
+  it("omits charged fee metadata for older reports", async () => {
+    mockSearchParams = new URLSearchParams("?runId=run-old");
+    vi.spyOn(api, "getRun").mockResolvedValue({ ...mockRun, id: "run-old" });
+
+    render(<Dashboard />);
+
+    await screen.findByText("run-old");
+    expect(screen.queryByText("FEE CHARGED")).toBeNull();
+  });
+
+  it("renders valid step timing and ignores invalid timing values", async () => {
+    mockSearchParams = new URLSearchParams("?runId=run-timing");
+    const timestamp = "2026-12-23T04:30:00.000Z";
+    vi.spyOn(api, "getRun").mockResolvedValue({
+      ...mockRun,
+      id: "run-timing",
+      steps: [
+        {
+          id: "timed-step",
+          type: "payment",
+          status: "passed",
+          timestamp,
+          durationMs: 125,
+          message: "Completed.",
+        },
+        {
+          id: "invalid-timing",
+          type: "payment",
+          status: "failed",
+          timestamp: "not-a-timestamp",
+          durationMs: -1,
+          message: "Failed.",
+        },
+      ],
+    });
+
+    const { container } = render(<Dashboard />);
+
+    expect(await screen.findByText("Duration: 125 ms")).toBeDefined();
+    expect(container.querySelector(`time[datetime="${timestamp}"]`)).not.toBeNull();
+    expect(screen.getAllByLabelText("Step timing")).toHaveLength(1);
+    expect(screen.queryByText("Duration: -1 ms")).toBeNull();
+    expect(screen.queryByText("Timestamp: not-a-timestamp")).toBeNull();
+  });
+
+  it("supports older reports without step timing fields", async () => {
+    mockSearchParams = new URLSearchParams("?runId=run-legacy");
+    vi.spyOn(api, "getRun").mockResolvedValue({
+      ...mockRun,
+      id: "run-legacy",
+      steps: [{ id: "legacy-step", type: "payment", status: "passed", message: "Completed." }],
+    });
+
+    render(<Dashboard />);
+
+    await screen.findByText("Completed.");
+    expect(screen.queryByLabelText("Step timing")).toBeNull();
+  });
+
+  it("renders valid assertion references and links only to existing steps", async () => {
+    mockSearchParams = new URLSearchParams("?runId=run-assertions");
+    vi.spyOn(api, "getRun").mockResolvedValue({
+      ...mockRun,
+      id: "run-assertions",
+      steps: [{ id: "payment-step", type: "payment", status: "passed", message: "Paid." }],
+      assertions: [
+        {
+          type: "balanceEquals",
+          status: "passed",
+          account: "primary-account",
+          asset: "native-xlm",
+          step: "payment-step",
+          expected: "10",
+          actual: "10",
+          message: "Balance matched.",
+        },
+        {
+          type: "stepSucceeded",
+          status: "failed",
+          account: "invalid reference",
+          asset: "",
+          step: "missing-step",
+          expected: true,
+          actual: false,
+          message: "Step did not succeed.",
+        },
+        {
+          type: "accountExists",
+          status: "passed",
+          expected: true,
+          actual: true,
+          message: "Legacy assertion.",
+        },
+      ],
+    });
+
+    const { container } = render(<Dashboard />);
+
+    expect(await screen.findByText("Balance matched.")).toBeDefined();
+    expect(screen.getByText("Account: Primary Account")).toBeDefined();
+    expect(screen.getByText("Asset: Native Xlm")).toBeDefined();
+    const stepLink = screen.getByRole("link", { name: "Step: Payment Step" });
+    expect(stepLink.getAttribute("href")).toBe("#step-payment-step");
+    expect(container.querySelector("#step-payment-step")).not.toBeNull();
+    expect(screen.getAllByLabelText("Assertion references")).toHaveLength(1);
+    expect(screen.getByText("Legacy assertion.")).toBeDefined();
+  });
+
   it("shows unavailable state for missing run", async () => {
     mockSearchParams = new URLSearchParams("?runId=invalid-run");
     const getRunMock = vi.spyOn(api, "getRun").mockRejectedValue(new Error("Not found"));
@@ -561,6 +816,7 @@ describe("Dashboard Sequential Polling and Recovery", () => {
     vi.restoreAllMocks();
     mockSearchParams = new URLSearchParams("?runId=run-123");
     vi.spyOn(api, "listScenarios").mockResolvedValue([mockScenarios[0]]);
+    mockScenarioDetails();
     vi.useFakeTimers();
   });
 
@@ -860,13 +1116,19 @@ describe("Scenario definition preview, rate limiting, and ARIA announcements (#3
       contentHash: "hash-full-123456789",
       network: "testnet",
       schemaVersion: 1,
-      accounts: [{ id: "acc1", label: "Sender" }],
-      assets: [{ code: "XLM", issuer: "native" }],
-      steps: [{ id: "step1", description: "Send payment" }],
-      assertions: [{ id: "ast1", description: "Balance check" }],
+      accounts: [{ id: "acc1", generate: true, fund: true }],
+      assets: [{ id: "xlm", type: "native", code: "XLM", issuer: "native" }],
+      steps: [{ id: "step1", type: "payment", description: "Send payment" }],
+      assertions: [{ type: "stepSucceeded", step: "step1" }],
     };
     vi.spyOn(api, "getScenario").mockResolvedValueOnce(mockDetail);
-    vi.spyOn(api, "getScenarioVersions").mockResolvedValue({ items: [] });
+    if (!window.URL.createObjectURL) window.URL.createObjectURL = vi.fn();
+    if (!window.URL.revokeObjectURL) window.URL.revokeObjectURL = vi.fn();
+    const createUrlSpy = vi.spyOn(window.URL, "createObjectURL").mockReturnValue("blob:scenario-json");
+    const revokeUrlSpy = vi.spyOn(window.URL, "revokeObjectURL").mockImplementation(() => {});
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      expect(this.download).toBe("xlm-payment-v1.json");
+    });
 
     render(<Dashboard />);
     await act(async () => { await Promise.resolve(); });
@@ -883,6 +1145,11 @@ describe("Scenario definition preview, rate limiting, and ARIA announcements (#3
       expect(screen.getByText("Detailed description of XLM payment.")).toBeDefined();
       expect(screen.getByText("hash-full-123456789")).toBeDefined();
     });
+
+    fireEvent.click(screen.getByRole("button", { name: "Download JSON" }));
+    expect(createUrlSpy).toHaveBeenCalledWith(expect.any(Blob));
+    expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+    expect(revokeUrlSpy).toHaveBeenCalledWith("blob:scenario-json");
   });
 
   it("runs the exact preview version and shows it before execution", async () => {
@@ -1230,189 +1497,65 @@ describe("Dashboard Report Download Feedback (#45)", () => {
   });
 });
 
-describe("Dashboard favorite button accessible labels (#191)", () => {
+describe("Dashboard bulk scenario export (#366)", () => {
   beforeEach(() => {
-    localStorage.clear();
     vi.spyOn(api, "listScenarios").mockResolvedValue(mockScenarios);
+    mockSearchParams = new URLSearchParams();
+    if (!window.URL.createObjectURL) window.URL.createObjectURL = vi.fn();
+    if (!window.URL.revokeObjectURL) window.URL.revokeObjectURL = vi.fn();
   });
 
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
-    localStorage.clear();
   });
 
-  it("gives each card's favorite button a distinct name that includes the scenario", async () => {
-    render(<Dashboard />);
-    const xlm = await screen.findByRole("button", { name: "Add XLM payment to favorites" });
-    const issued = screen.getByRole("button", { name: "Add Issued asset payment to favorites" });
-    screen.getByRole("button", { name: "Add Missing trustline to favorites" });
-
-    expect(xlm).not.toBe(issued);
-    expect(xlm.getAttribute("aria-label")).not.toBe(issued.getAttribute("aria-label"));
-    // No generic, indistinguishable label is left behind.
-    expect(screen.queryByRole("button", { name: "Add to favorites" })).toBeNull();
-  });
-
-  it("switches to a named remove label and keeps aria-pressed when toggled", async () => {
-    const user = userEvent.setup();
-    render(<Dashboard />);
-    const button = await screen.findByRole("button", { name: "Add XLM payment to favorites" });
-    expect(button.getAttribute("aria-pressed")).toBe("false");
-
-    await user.click(button);
-
-    const pressed = screen.getByRole("button", { name: "Remove XLM payment from favorites" });
-    expect(pressed.getAttribute("aria-pressed")).toBe("true");
-    // The other card is unaffected.
-    const other = screen.getByRole("button", { name: "Add Issued asset payment to favorites" });
-    expect(other.getAttribute("aria-pressed")).toBe("false");
-
-    await user.click(pressed);
-    expect(
-      screen.getByRole("button", { name: "Add XLM payment to favorites" }).getAttribute("aria-pressed"),
-    ).toBe("false");
-  });
-
-  it("uses the remove label for favorites restored from storage", async () => {
-    localStorage.setItem("esure:favorite-scenarios", JSON.stringify(["missing-trustline"]));
-    render(<Dashboard />);
-
-    const restored = await screen.findByRole("button", { name: "Remove Missing trustline from favorites" });
-    expect(restored.getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getByRole("button", { name: "Add XLM payment to favorites" })).toBeDefined();
-  });
-});
-
-describe("Dashboard ARIA live region announcements for async error recovery (#610)", () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
-    mockSearchParams = new URLSearchParams();
-    vi.spyOn(api, "listScenarios").mockResolvedValue(mockScenarios);
-  });
-
-  afterEach(() => {
-    cleanup();
-    vi.restoreAllMocks();
-    mockSearchParams = new URLSearchParams();
-  });
-
-  it("announces catalogue recovery after a previous failure", async () => {
-    const listScenariosMock = vi.spyOn(api, "listScenarios");
-
-    // First render fails
-    listScenariosMock.mockRejectedValueOnce(new Error("Network Error"));
-    render(<Dashboard />);
-    await waitFor(() => {
-      expect(screen.getByText("Couldn't load scenarios")).toBeDefined();
-    });
-
-    // Live region should not announce recovery while still in error
-    const liveRegion = document.getElementById("run-live-region");
-    expect(liveRegion).not.toBeNull();
-
-    // Second render succeeds -> recovery announcement
-    listScenariosMock.mockResolvedValue(mockScenarios);
-    render(<Dashboard />);
-    await waitFor(() => {
-      expect(screen.getByText("XLM payment")).toBeDefined();
-    });
-
-    await waitFor(() => {
-      expect(liveRegion?.textContent).toContain("Catalogue recovered");
-    });
-  });
-
-  it("does not announce catalogue recovery when there was no prior failure", async () => {
-    vi.spyOn(api, "listScenarios").mockResolvedValue(mockScenarios);
-    const liveRegion = document.getElementById("run-live-region");
-
-    render(<Dashboard />);
-    await waitFor(() => {
-      expect(screen.getByText("XLM payment")).toBeDefined();
-    });
-
-    // No recovery announcement expected on a clean load
-    expect(liveRegion?.textContent).not.toContain("Catalogue recovered");
-  });
-
-  it("announces polling recovery after transient failures", async () => {
-    vi.useFakeTimers();
-    const getRunMock = vi.spyOn(api, "getRun")
-      .mockResolvedValueOnce({ ...mockRun, status: "running" })
-      .mockRejectedValueOnce(new Error("Network glitch 1"))
-      .mockRejectedValueOnce(new Error("Network glitch 2"))
-      .mockResolvedValueOnce({ ...mockRun, status: "passed" });
-
-    mockSearchParams = new URLSearchParams("?runId=run-123");
-    vi.spyOn(api, "listScenarios").mockResolvedValue([mockScenarios[0]]);
-
-    render(<Dashboard />);
-    await act(async () => { await Promise.resolve(); });
-
-    const liveRegion = document.getElementById("run-live-region");
-    expect(liveRegion).not.toBeNull();
-
-    // Wait for the failure to surface
-    await act(async () => { vi.advanceTimersByTime(1000); await Promise.resolve(); });
-    expect(getRunMock).toHaveBeenCalledTimes(2);
-
-    // Advance past retries to recovery
-    await act(async () => { vi.advanceTimersByTime(2000); await Promise.resolve(); });
-    expect(getRunMock).toHaveBeenCalledTimes(3);
-
-    await act(async () => { vi.advanceTimersByTime(2000); await Promise.resolve(); });
-    expect(getRunMock).toHaveBeenCalledTimes(4);
-
-    // Recovery announcement should appear
-    await waitFor(() => {
-      expect(liveRegion?.textContent).toContain("Run monitoring resumed");
-    });
-
-    vi.useRealTimers();
-  });
-
-  it("does not duplicate announcements for the same state", async () => {
-    vi.spyOn(api, "listScenarios").mockResolvedValue(mockScenarios);
-    const liveRegion = document.getElementById("run-live-region");
-
-    render(<Dashboard />);
-    await waitFor(() => {
-      expect(screen.getByText("XLM payment")).toBeDefined();
-    });
-
-    const firstAnnouncement = liveRegion?.textContent;
-    // Re-rendering with the same state should not produce a duplicate announcement
-    render(<Dashboard />);
-    await waitFor(() => {
-      expect(screen.getByText("XLM payment")).toBeDefined();
-    });
-
-    expect(liveRegion?.textContent).toBe(firstAnnouncement);
-  });
-
-  it("announces terminal run states", async () => {
-    const passedRun: RunReport = {
-      ...mockRun,
-      status: "passed",
-      completedAt: new Date().toISOString(),
-      steps: [{ id: "pay", type: "payment", status: "passed", message: "Payment succeeded." }],
-      assertions: [{ type: "balanceEquals", status: "passed", expected: "100", actual: "100", message: "Balance matches." }],
-      summary: { stepsPassed: 1, stepsFailed: 0, assertionsPassed: 1, assertionsFailed: 0 },
+  it("exports only selected Testnet scenarios and releases the generated file URL", async () => {
+    const detailFor = (id: string): api.ScenarioDetail => {
+      const summary = mockScenarios.find((scenario) => scenario.id === id);
+      if (!summary) throw new Error(`Unknown scenario ${id}`);
+      return {
+        ...summary,
+        network: "testnet",
+        schemaVersion: 1,
+        accounts: [],
+        assets: [],
+        steps: [{ id: "payment", type: "payment", amount: "12.0000001" }],
+        assertions: [],
+      };
     };
-
-    vi.spyOn(api, "getRun").mockResolvedValue(passedRun);
-    mockSearchParams = new URLSearchParams("?runId=run-123");
-    vi.spyOn(api, "listScenarios").mockResolvedValue([mockScenarios[0]]);
+    const getScenarioMock = vi.spyOn(api, "getScenario")
+      .mockImplementation(async (id) => detailFor(id));
+    const createUrlSpy = vi.spyOn(window.URL, "createObjectURL").mockReturnValue("blob:scenario-bundle");
+    const revokeUrlSpy = vi.spyOn(window.URL, "revokeObjectURL").mockImplementation(() => {});
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
 
     render(<Dashboard />);
-    await waitFor(() => {
-      expect(screen.getByText("run-123")).toBeDefined();
-    });
+    await screen.findByText("03 AVAILABLE");
 
-    const liveRegion = document.getElementById("run-live-region");
-    await waitFor(() => {
-      expect(liveRegion?.textContent).toContain("Run passed");
-    });
+    fireEvent.click(screen.getByRole("button", { name: "Select XLM payment for export" }));
+    fireEvent.click(screen.getByRole("button", { name: "Select Issued asset payment for export" }));
+    fireEvent.click(screen.getByRole("button", { name: "Export selected JSON" }));
+
+    await waitFor(() => expect(createUrlSpy).toHaveBeenCalledWith(expect.any(Blob)));
+    expect(getScenarioMock.mock.calls.map(([id]) => id)).toEqual(["xlm-payment", "issued-asset-payment"]);
+    expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+    expect(revokeUrlSpy).toHaveBeenCalledWith("blob:scenario-bundle");
+  });
+
+  it("shows malformed detail errors and does not create a partial export", async () => {
+    vi.spyOn(api, "getScenario").mockRejectedValue(
+      new api.ApiError("The server returned an invalid response. Please try again.", "INVALID_RESPONSE", 200),
+    );
+    const createUrlSpy = vi.spyOn(window.URL, "createObjectURL").mockReturnValue("blob:unused");
+
+    render(<Dashboard />);
+    await screen.findByText("03 AVAILABLE");
+    fireEvent.click(screen.getByRole("button", { name: "Select XLM payment for export" }));
+    fireEvent.click(screen.getByRole("button", { name: "Export selected JSON" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("INVALID_RESPONSE");
+    expect(createUrlSpy).not.toHaveBeenCalled();
   });
 });
+

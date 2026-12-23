@@ -8,6 +8,7 @@ import {
   canonicalDecimal,
   isExpectedMissingTrustlineError,
   matchesFailure,
+  minimumReserveStroops,
   normalizeStellarError,
   signalSleep,
   StellarTestnetGateway,
@@ -44,6 +45,40 @@ describe("balanceDeltaAssertion", () => {
 
   it("reports the actual delta when it differs", () => {
     expect(balanceDeltaAssertion("10", "14.5", "5", "ok")).toMatchObject({ status: "failed", actual: "4.5" });
+  });
+});
+
+describe("minimum reserve stroop arithmetic (#530)", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("uses exact integer stroops at trustline and offer subentry boundaries", () => {
+    expect(minimumReserveStroops("5000000", 0)).toBe("10000000");
+    expect(minimumReserveStroops("5000000", 1)).toBe("15000000");
+    expect(minimumReserveStroops("5000000", 2)).toBe("20000000");
+    expect(minimumReserveStroops("999999999", 1000000)).toBe("1000001998999998");
+  });
+
+  it("checks Horizon subentry counts at each trustline and offer lifecycle checkpoint", async () => {
+    const counts = [1, 2, 1, 0];
+    vi.spyOn(Horizon.Server.prototype, "accounts").mockReturnValue({
+      accountId: () => ({ call: async () => ({ subentry_count: counts.shift()! }) }),
+    } as unknown as ReturnType<Horizon.Server["accounts"]>);
+    vi.spyOn(Horizon.Server.prototype, "loadAccount").mockImplementation(async (key) =>
+      Object.assign(new Account(key, "1"), { balances: [] }) as unknown as Awaited<ReturnType<Horizon.Server["loadAccount"]>>,
+    );
+    vi.spyOn(Horizon.Server.prototype, "fetchTimebounds").mockResolvedValue({ minTime: 0, maxTime: 2_000_000_000 });
+    vi.spyOn(Horizon.Server.prototype, "submitTransaction").mockImplementation(async () =>
+      ({ hash: "b".repeat(64), ledger: 400 }) as Horizon.HorizonApi.SubmitTransactionResponse,
+    );
+
+    const scenario = createScenarioRegistry().find("minimum-reserve-subentry-lifecycle")!;
+    scenario.accounts.forEach((account) => { account.fund = false; });
+    const result = await new StellarTestnetGateway("https://horizon.example", "https://friendbot.example").execute(scenario);
+    expect(result.assertions).toHaveLength(4);
+    expect(result.assertions.every((assertion) => assertion.status === "passed")).toBe(true);
+    expect(result.assertions.map((assertion) => (assertion.actual as Record<string, unknown>).minimumReserveStroops)).toEqual([
+      "15000000", "20000000", "15000000", "10000000",
+    ]);
   });
 });
 
@@ -91,6 +126,37 @@ describe("Stellar result-code normalization", () => {
       stellarOperationCodes: ["op_no_trust"],
     });
     expect(JSON.stringify(normalized)).not.toContain(secret);
+  });
+});
+
+describe("stale sequence scenario", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("reports tx_bad_seq for the competing submission and confirms only one ledger operation", async () => {
+    let submissions = 0;
+    vi.spyOn(Horizon.Server.prototype, "loadAccount").mockImplementation(async (key) =>
+      // Both transactions are deliberately built against the same sequence.
+      Object.assign(new Account(key, "1"), { balances: [] }) as unknown as Awaited<ReturnType<Horizon.Server["loadAccount"]>>,
+    );
+    vi.spyOn(Horizon.Server.prototype, "fetchTimebounds").mockResolvedValue({ minTime: 0, maxTime: 2_000_000_000 });
+    vi.spyOn(Horizon.Server.prototype, "submitTransaction").mockImplementation(async () => {
+      submissions += 1;
+      if (submissions === 1) return { hash: "a".repeat(64), ledger: 101 } as Horizon.HorizonApi.SubmitTransactionResponse;
+      throw horizonError("tx_bad_seq", []);
+    });
+
+    const scenario = createScenarioRegistry().find("stale-sequence-after-competing-submission");
+    expect(scenario).toBeDefined();
+    const result = await new StellarTestnetGateway("https://horizon.example", "https://friendbot.example", { horizonRetry: { maxRetries: 0 } }).execute(scenario!);
+
+    expect(submissions).toBe(2); // one accepted operation and one rejected attempt
+    expect(result.steps).toMatchObject([
+      { id: "first-payment", status: "passed", transactionHash: "a".repeat(64), ledger: 101 },
+      { id: "stale-payment", status: "failed", stellarTransactionCode: "tx_bad_seq" },
+    ]);
+    expect(result.steps[1]).not.toHaveProperty("transactionHash");
+    expect(result.assertions.every((assertion) => assertion.status === "passed")).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("result_xdr");
   });
 });
 
@@ -264,6 +330,21 @@ describe("StellarTestnetGateway Friendbot bounded retry", () => {
         minTime: Math.floor(Date.now() / 1_000),
         maxTime: Math.floor(Date.now() / 1_000) + 60,
       }));
+      // Stub offers() so captureCreatedOfferId resolves for each manageSellOffer submission.
+      let offerCallIndex = 0;
+      const offerIds = ["11001", "11002", "11003", "11004", "11005"];
+      const offerBuilder: Record<string, unknown> = {
+        forAccount: () => offerBuilder,
+        limit: () => offerBuilder,
+        selling: () => offerBuilder,
+        buying: () => offerBuilder,
+        call: async () => {
+          const id = offerIds[Math.min(offerCallIndex++, offerIds.length - 1)];
+          return { records: [{ id, amount: "100.0000000", price: "1.0000000" }] };
+        },
+      };
+      vi.spyOn(Horizon.Server.prototype as unknown as { offers: () => unknown }, "offers")
+        .mockReturnValue(offerBuilder);
     });
 
     afterEach(() => {
@@ -1491,6 +1572,7 @@ describe("expected-failure path-payment fixtures", () => {
     let issuerKey: string | undefined;
     let marketMakerKey: string | undefined;
     let recipientKey: string | undefined;
+    let lastOfferRecord: { id: string; amount: string; price: string } | undefined;
     // Mock Friendbot so funding steps don't reach the network.
     const fetchMock = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
@@ -1511,8 +1593,9 @@ describe("expected-failure path-payment fixtures", () => {
           recipientKey ??= operation.destination;
         }
         if (operation.type === "manageSellOffer") {
-          marketMakerKey = transaction.source;
+          marketMakerKey = (transaction as Transaction).source;
           for (const asset of [operation.selling, operation.buying]) if (asset instanceof Asset) issuerKey ??= asset.getIssuer();
+          lastOfferRecord = { id: "99001", amount: (operation as unknown as { amount: string }).amount, price: (operation as unknown as { price: string }).price };
         }
         if (operation.type === "pathPaymentStrictReceive" || operation.type === "pathPaymentStrictSend") {
           recipientKey = operation.destination;
@@ -1522,6 +1605,16 @@ describe("expected-failure path-payment fixtures", () => {
       }
       return { hash: "a".repeat(64), ledger: 100 } as Horizon.HorizonApi.SubmitTransactionResponse;
     });
+    // Stub offers() so captureCreatedOfferId (called after each manageSellOffer submission)
+    // resolves immediately with the submitted offer data.
+    const offersBuilder: Record<string, unknown> = {
+      forAccount: () => offersBuilder,
+      limit: () => offersBuilder,
+      selling: () => offersBuilder,
+      buying: () => offersBuilder,
+      call: async () => ({ records: lastOfferRecord ? [lastOfferRecord] : [] }),
+    };
+    vi.spyOn(Horizon.Server.prototype as unknown as { offers: () => unknown }, "offers").mockReturnValue(offersBuilder);
   }
 
   function expectAtomicFailure(execution: Awaited<ReturnType<StellarTestnetGateway["execute"]>>, stepType: "pathPaymentStrictSend" | "pathPaymentStrictReceive", codes: string[]) {
@@ -1782,5 +1875,116 @@ describe("Issue #93 — feeAwareNativeBalanceDelta assertion", () => {
     expect(expected.amount).toBe("-5");
     expect(expected.fee).toBe("0.00001");
     expect(actual.delta).toBeDefined();
+  });
+});
+
+// Offer replacement: create one resting offer, then update it by offer ID.
+describe("offer replacement execution", () => {
+  beforeEach(() => vi.useRealTimers());
+  afterEach(() => vi.restoreAllMocks());
+
+  type OfferRecord = { id: string; amount: string; price: string };
+
+  /**
+   * Deterministic Horizon harness for the bundled offer-replacement fixture.
+   * Submissions reveal the generated issuer/maker keys; the manageSellOffer
+   * submissions drive the mocked offers endpoint between the created and the
+   * replaced offer state. `removed` swaps the post-replacement state for an
+   * empty offers page so offer assertions must report null/0 evidence.
+   */
+  function setupOfferReplacementHarness(removed: boolean) {
+    const scenario = createScenarioRegistry().find("offer-replacement")!;
+    let issuerKey: string | undefined;
+    let makerKey: string | undefined;
+    let restingOffer: OfferRecord | undefined = { id: "424242", amount: "100.0000000", price: "1.0000000" };
+    const manageOfferOperations: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 200 }));
+    vi.spyOn(Horizon.Server.prototype, "fetchTimebounds").mockResolvedValue({ minTime: 0, maxTime: 2_000_000_000 });
+    vi.spyOn(Horizon.Server.prototype, "loadAccount").mockImplementation(async (key) => {
+      const balances = issuerKey && key === makerKey
+        ? [{ asset_type: "credit_alphanum4", asset_code: "EUR", asset_issuer: issuerKey, balance: "60.0000000", limit: "1000.0000000" }]
+        : [];
+      return Object.assign(new Account(key, "1"), { balances }) as unknown as Awaited<ReturnType<Horizon.Server["loadAccount"]>>;
+    });
+    vi.spyOn(Horizon.Server.prototype, "submitTransaction").mockImplementation(async (transaction) => {
+      for (const operation of transaction.operations) {
+        if (operation.type === "changeTrust" && operation.line instanceof Asset) issuerKey ??= operation.line.getIssuer();
+        if (operation.type === "payment" && operation.asset instanceof Asset) {
+          issuerKey ??= operation.asset.getIssuer();
+          makerKey ??= operation.destination;
+        }
+        if (operation.type === "manageSellOffer") {
+          makerKey = (transaction as Transaction).source;
+          for (const asset of [operation.selling, operation.buying]) if (asset instanceof Asset) issuerKey ??= asset.getIssuer();
+          manageOfferOperations.push(operation as unknown as Record<string, unknown>);
+          const rawOfferId = (operation as unknown as { offerId?: string | number | bigint }).offerId;
+          const offerId = rawOfferId === undefined ? undefined : String(rawOfferId);
+          restingOffer = offerId !== undefined && offerId !== "0"
+            ? (removed ? undefined : { id: offerId, amount: "40.0000000", price: "2.5000000" })
+            : { id: "424242", amount: "100.0000000", price: "1.0000000" };
+        }
+      }
+      return { hash: "o".repeat(64), ledger: 400 } as Horizon.HorizonApi.SubmitTransactionResponse;
+    });
+    const builder: Record<string, unknown> = {
+      forAccount: () => builder,
+      limit: () => builder,
+      selling: () => builder,
+      buying: () => builder,
+      call: async () => ({ records: restingOffer ? [restingOffer] : [] }),
+    };
+    const serverPrototype = Horizon.Server.prototype as unknown as { offers: (...args: unknown[]) => unknown };
+    vi.spyOn(serverPrototype, "offers").mockReturnValue(builder);
+    const gateway = new StellarTestnetGateway("https://horizon.example", "https://friendbot.example", { fetch: fetchMock, sleep: async () => {} });
+    return { scenario, gateway, manageOfferOperations };
+  }
+
+  it("replaces the resting offer by ID and asserts the updated amount, price, and single offer", async () => {
+    const { scenario, gateway, manageOfferOperations } = setupOfferReplacementHarness(false);
+
+    const execution = await gateway.execute(scenario);
+
+    expect(execution.steps.map((step) => step.type)).toEqual(["fundAccounts", "changeTrust", "payment", "manageSellOffer", "manageSellOffer"]);
+    expect(execution.steps.every((step) => step.status === "passed")).toBe(true);
+    expect(manageOfferOperations).toHaveLength(2);
+    const creationOfferId = (manageOfferOperations[0] as { offerId?: string }).offerId;
+    expect(creationOfferId === undefined || creationOfferId === "0").toBe(true);
+    expect((manageOfferOperations[1] as { offerId?: string }).offerId).toBe("424242");
+    expect(execution.assertions.find((assertion) => assertion.type === "offerMatches")).toMatchObject({
+      status: "passed",
+      expected: { amount: "40", price: "2.5" },
+      actual: { amount: "40", price: "2.5" },
+      step: "replace-eur-for-xlm-offer",
+    });
+    expect(execution.assertions.find((assertion) => assertion.type === "offerCountEquals")).toMatchObject({
+      status: "passed",
+      expected: 1,
+      actual: 1,
+      account: "maker",
+    });
+    expect(execution.assertions.find((assertion) => assertion.type === "balanceEquals")).toMatchObject({
+      status: "passed",
+      expected: "60",
+      actual: "60",
+    });
+    expect(execution.assertions.every((assertion) => assertion.status === "passed")).toBe(true);
+  });
+
+  it("reports null and zero offer evidence when replacement leaves no resting offer", async () => {
+    const { scenario, gateway } = setupOfferReplacementHarness(true);
+
+    const execution = await gateway.execute(scenario);
+
+    expect(execution.steps.every((step) => step.status === "passed")).toBe(true);
+    expect(execution.assertions.find((assertion) => assertion.type === "offerMatches")).toMatchObject({
+      status: "failed",
+      expected: { amount: "40", price: "2.5" },
+      actual: null,
+    });
+    expect(execution.assertions.find((assertion) => assertion.type === "offerCountEquals")).toMatchObject({
+      status: "failed",
+      expected: 1,
+      actual: 0,
+    });
   });
 });

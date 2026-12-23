@@ -68,6 +68,15 @@ export interface StellarGatewayOptions {
    * sleeps. Production callers leave this unset.
    */
   retrySignal?: AbortSignal;
+  /**
+   * Issue #4: per-request deadline applied to every individual Horizon HTTP
+   * call (account loading, timebounds fetch, transaction lookup, submission).
+   * When a single request exceeds this limit an AbortError is thrown, which
+   * the existing retry/timeout classification logic then promotes to a
+   * horizonTimeoutError. Defaults to 20 000 ms (20 s).
+   * Set to 0 to disable per-request timeout (not recommended for production).
+   */
+  requestTimeoutMs?: number;
 }
 
 /** Issue #83: a clock abstraction so timing tests can avoid real delays. */
@@ -108,6 +117,13 @@ export const DEFAULT_HORIZON_RETRY_CONFIG = {
   factor: 2,
 } as const;
 
+/** Stellar minimum balance is (2 + subentries) times the protocol base reserve. */
+export function minimumReserveStroops(baseReserveStroops: string, subentryCount: number): string {
+  if (!/^[1-9][0-9]{0,8}$/.test(baseReserveStroops) || !Number.isSafeInteger(subentryCount) || subentryCount < 0) {
+    throw new Error("Invalid minimum reserve inputs.");
+  }
+  return (BigInt(baseReserveStroops) * (2n + BigInt(subentryCount))).toString();
+}
 const DEFAULT_MAX_CONCURRENT_FRIENDBOT_REQUESTS = 5;
 
 export function calculateRetryDelay(
@@ -193,9 +209,17 @@ export class StellarTestnetGateway implements LedgerGateway {
   async execute(scenario: ValidatedScenario, options: LedgerExecutionOptions = {}): Promise<LedgerExecution> {
     const accounts = new Map(scenario.accounts.map((account) => [account.id, Keypair.random()]));
     const assets = new Map(scenario.assets.map((asset) => [asset.id, this.resolveAsset(asset, accounts)]));
+    /**
+     * Resting offer IDs captured per manageSellOffer step, keyed by step id.
+     * Creation steps record the Horizon-assigned offer ID; replacement steps
+     * inherit the referenced step's ID so a later update targets the same
+     * resting offer instead of placing a duplicate one.
+     */
+    const offerIds = new Map<string, string>();
     const steps: StepResult[] = [];
     const assertions: AssertionResult[] = [];
     const outcomes = new Map<string, StepOutcome>();
+    const reserveSnapshots = new Map<string, number | Error>();
 
     const funded = scenario.accounts.filter((account) => account.fund);
     if (funded.length) {
@@ -220,10 +244,22 @@ export class StellarTestnetGateway implements LedgerGateway {
       const startedAt = clock.isoNow();
       const startMark = clock.monotonicNow();
       try {
-        const result = await executeBounded(definition.id, options, async () => this.executeOperation(definition, accounts, assets));
+        const result = await executeBounded(definition.id, options, async () => this.executeOperation(definition, accounts, assets, offerIds));
         const timed = withTiming(result, startedAt, startMark, clock);
         const outcome = { result: timed, succeeded: true } satisfies StepOutcome;
         outcomes.set(definition.id, outcome);
+        for (const assertion of scenario.assertions) {
+          if (assertion.type !== "minimumReserveAtStep" || assertion.step !== definition.id) continue;
+          const accountId = required(accounts, assertion.account).publicKey();
+          try {
+            const record = await executeBounded(`reserve-${definition.id}`, options, async () =>
+              this.withHorizonRetry(() => this.#server.accounts().accountId(accountId).call(), "reserve checkpoint lookup"));
+            if (!Number.isInteger(record.subentry_count) || record.subentry_count < 0) throw new Error("Horizon reserve checkpoint is missing a valid subentry count.");
+            reserveSnapshots.set(`${definition.id}:${assertion.account}`, record.subentry_count);
+          } catch {
+            reserveSnapshots.set(`${definition.id}:${assertion.account}`, new Error("Horizon reserve checkpoint could not be read."));
+          }
+        }
         recordStep(steps, timed, options);
       } catch (error) {
         const safe = normalizeStellarError(error, definition.id);
@@ -242,7 +278,7 @@ export class StellarTestnetGateway implements LedgerGateway {
 
     for (const definition of scenario.assertions) {
       try {
-        const result = withSubjectRefs(await this.evaluateAssertion(definition, accounts, assets, outcomes, initialBalances, steps, options), definition);
+        const result = withSubjectRefs(await this.evaluateAssertion(definition, accounts, assets, outcomes, initialBalances, steps, offerIds, scenario.steps, options), definition);
         recordAssertion(assertions, result, options);
       } catch (error) {
         throw normalizeStellarError(error, `assert-${definition.type}`);
@@ -257,7 +293,7 @@ export class StellarTestnetGateway implements LedgerGateway {
       : new Asset(definition.code, required(accounts, definition.issuer).publicKey());
   }
 
-  private async executeOperation(definition: ScenarioStep, accounts: Map<string, Keypair>, assets: Map<string, Asset>): Promise<StepResult> {
+  private async executeOperation(definition: ScenarioStep, accounts: Map<string, Keypair>, assets: Map<string, Asset>, offerIds: Map<string, string>): Promise<StepResult> {
     if (definition.type === "changeTrust") {
       const response = await this.submit(required(accounts, definition.account), [Operation.changeTrust({ asset: required(assets, definition.asset), ...(definition.limit && { limit: definition.limit }) })]);
       return transactionStep(definition.id, definition.type, response);
@@ -271,12 +307,29 @@ export class StellarTestnetGateway implements LedgerGateway {
       return transactionStep(definition.id, definition.type, response);
     }
     if (definition.type === "manageSellOffer") {
-      const response = await this.submit(required(accounts, definition.account), [Operation.manageSellOffer({
-        selling: required(assets, definition.sellingAsset),
-        buying: required(assets, definition.buyingAsset),
+      const account = required(accounts, definition.account);
+      const selling = required(assets, definition.sellingAsset);
+      const buying = required(assets, definition.buyingAsset);
+      const replacedOfferId = definition.replaceOfferStep !== undefined ? offerIds.get(definition.replaceOfferStep) : undefined;
+      if (definition.replaceOfferStep !== undefined && replacedOfferId === undefined) {
+        throw new SafeRunError({
+          code: "OFFER_REFERENCE_UNAVAILABLE",
+          message: `Step ${definition.id} replaces an offer whose resting offer ID was not captured earlier in this run.`,
+          category: "internal",
+          retryable: false,
+          failedStepId: definition.id,
+        });
+      }
+      const response = await this.submit(account, [Operation.manageSellOffer({
+        selling,
+        buying,
         amount: definition.amount,
         price: definition.price,
+        ...(replacedOfferId !== undefined && { offerId: replacedOfferId }),
       })]);
+      // Creation learns the Horizon-assigned offer ID; replacement keeps the referenced step's ID.
+      const offerId = replacedOfferId ?? await this.captureCreatedOfferId(definition.id, account.publicKey(), selling, buying, definition.amount, definition.price);
+      offerIds.set(definition.id, offerId);
       return transactionStep(definition.id, definition.type, response);
     }
     if (definition.type === "setIssuerFlags") {
@@ -305,6 +358,28 @@ export class StellarTestnetGateway implements LedgerGateway {
         amount: definition.amount,
       })]);
       return transactionStep(definition.id, definition.type, response);
+    }
+
+    // Sponsorship: beginSponsoring and endSponsoring must be submitted in the
+    // same transaction to satisfy the Stellar protocol requirement that every
+    // beginSponsoringFutureReserves is closed by endSponsoringFutureReserves
+    // within the same transaction envelope.  The gateway executes this as a
+    // two-signer transaction: the sponsor signs first, the sponsored account
+    // co-signs so that the endSponsoringFutureReserves operation (which has the
+    // sponsored account as its source) is authorised.
+    if (definition.type === "beginSponsoring") {
+      const sponsorKeypair = required(accounts, definition.sponsor);
+      const sponsoredKeypair = required(accounts, definition.sponsored);
+      const response = await this.submitSponsorship(sponsorKeypair, sponsoredKeypair);
+      return transactionStep(definition.id, definition.type, response);
+    }
+
+    if (definition.type === "endSponsoring") {
+      // endSponsoring steps are executed as part of the paired beginSponsoring
+      // transaction and therefore produce no independent on-chain transaction.
+      // We return a synthetic passed result so the step appears in the report
+      // while the actual ledger work was recorded on the begin step.
+      return basicStep(definition.id, definition.type, "Sponsorship block closed (paired with beginSponsoring step).");
     }
 
     const path = definition.path.map((assetId) => required(assets, assetId));
@@ -336,6 +411,8 @@ export class StellarTestnetGateway implements LedgerGateway {
     outcomes: Map<string, StepOutcome>,
     initialBalances: Map<string, string>,
     steps: StepResult[],
+    offerIds: Map<string, string>,
+    stepDefinitions: ScenarioStep[],
     options: LedgerExecutionOptions,
   ): Promise<AssertionResult> {
     switch (definition.type) {
@@ -405,6 +482,37 @@ export class StellarTestnetGateway implements LedgerGateway {
         }
         return comparison(definition.type, definition.authorized, actual, `Trustline ${definition.account}/${definition.asset} authorization matched ${definition.authorized}.`);
       }
+      case "offerMatches": {
+        const target = stepDefinitions.find((step): step is Extract<ScenarioStep, { type: "manageSellOffer" }> => step.type === "manageSellOffer" && step.id === definition.step);
+        const expected = { amount: canonicalDecimal(definition.amount), price: canonicalDecimal(definition.price) };
+        if (!target) {
+          return { type: definition.type, status: "failed", expected, actual: null, message: `Assertion target step ${definition.step} is not a manageSellOffer step.` };
+        }
+        const offers = await executeBounded(`assert-${definition.type}`, options, async () =>
+          this.loadOfferRecords(required(accounts, target.account).publicKey(), required(assets, target.sellingAsset), required(assets, target.buyingAsset)));
+        const offerId = offerIds.get(definition.step);
+        const record = offerId !== undefined ? offers.find((candidate) => offerField(candidate, "id") === offerId) : undefined;
+        const actual = record
+          ? { amount: canonicalDecimal(offerField(record, "amount") ?? ""), price: canonicalDecimal(offerPriceDecimal(record) ?? "") }
+          : null;
+        const passed = actual !== null && JSON.stringify(actual) === JSON.stringify(expected);
+        return {
+          type: definition.type,
+          status: passed ? "passed" : "failed",
+          expected,
+          actual,
+          message: passed
+            ? `Resting offer for step ${definition.step} reports amount ${expected.amount} and price ${expected.price}.`
+            : `No resting offer for step ${definition.step} reports amount ${expected.amount} and price ${expected.price}.`,
+        };
+      }
+      case "offerCountEquals": {
+        const selling = definition.sellingAsset !== undefined ? required(assets, definition.sellingAsset) : undefined;
+        const buying = definition.buyingAsset !== undefined ? required(assets, definition.buyingAsset) : undefined;
+        const offers = await executeBounded(`assert-${definition.type}`, options, async () =>
+          this.loadOfferRecords(required(accounts, definition.account).publicKey(), selling, buying));
+        return comparison(definition.type, definition.count, offers.length, `Account ${definition.account} holds exactly ${definition.count} resting offer(s).`);
+      }
       case "feeAwareNativeBalanceDelta": {
         const before = required(initialBalances, balanceKey(definition.account, definition.asset));
         const after = await this.readBalanceOrZero(required(accounts, definition.account).publicKey(), required(assets, definition.asset), options, `assert-${definition.type}`);
@@ -418,6 +526,16 @@ export class StellarTestnetGateway implements LedgerGateway {
         const actualEvidence: Record<string, unknown> = { delta: stroopsToDecimal(actualDeltaStroops), fee: feeStroops !== undefined ? stroopsToDecimal(feeStroops) : null };
         const passed = actualDeltaStroops === expectedTotalStroops;
         return { type: definition.type, status: passed ? "passed" : "failed", expected: expectedEvidence, actual: actualEvidence, message: passed ? `Fee-aware native balance delta for ${definition.account}/${definition.asset} matched.` : `Expected delta ${stroopsToDecimal(expectedTotalStroops)} (amount ${canonicalDecimal(definition.amount)}, fee ${feeStroops !== undefined ? stroopsToDecimal(feeStroops) : "unknown"}), received ${stroopsToDecimal(actualDeltaStroops)}.` };
+      }
+      case "minimumReserveAtStep": {
+        const actualSubentries = required(reserveSnapshots, `${definition.step}:${definition.account}`);
+        if (actualSubentries instanceof Error) throw actualSubentries;
+        const expected = minimumReserveStroops(definition.baseReserveStroops, definition.subentryCount);
+        const actual = minimumReserveStroops(definition.baseReserveStroops, actualSubentries);
+        return comparison(definition.type,
+          { baseReserveStroops: definition.baseReserveStroops, subentryCount: definition.subentryCount, minimumReserveStroops: expected },
+          { baseReserveStroops: definition.baseReserveStroops, subentryCount: actualSubentries, minimumReserveStroops: actual },
+          `Minimum reserve at ${definition.step} used the stated ${definition.baseReserveStroops} stroop base reserve and Horizon subentry count ${actualSubentries}.`);
       }
     }
   }
@@ -570,6 +688,37 @@ export class StellarTestnetGateway implements LedgerGateway {
     return this.withHorizonRetry(() => this.#server.submitTransaction(transaction), "transaction submission");
   }
 
+  /**
+   * Submit a sponsored-reserve transaction as defined by the Stellar
+   * sponsorship protocol (CAP-0033).  The transaction contains exactly two
+   * operations in the required order:
+   *   1. BeginSponsoringFutureReserves  (source = sponsor)
+   *   2. EndSponsoringFutureReserves    (source = sponsored)
+   *
+   * Both signers must co-sign so that the sponsored-account source operation
+   * is authorised.  On success the sponsor will pay the base reserve for any
+   * entries created between the two operations in this transaction.
+   *
+   * Testnet scope: uses Networks.TESTNET and Friendbot-funded accounts.
+   */
+  private async submitSponsorship(
+    sponsorKeypair: Keypair,
+    sponsoredKeypair: Keypair,
+  ): Promise<Horizon.HorizonApi.SubmitTransactionResponse> {
+    const account = await this.withHorizonRetry(() => this.#server.loadAccount(sponsorKeypair.publicKey()), "account loading");
+    const timebounds = await this.withHorizonRetry(() => this.#server.fetchTimebounds(60), "transaction submission");
+    const builder = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: Networks.TESTNET, timebounds });
+    builder.addOperation(
+      Operation.beginSponsoringFutureReserves({ sponsoredId: sponsoredKeypair.publicKey() }),
+    );
+    builder.addOperation(
+      Operation.endSponsoringFutureReserves({ source: sponsoredKeypair.publicKey() }),
+    );
+    const transaction = builder.build();
+    transaction.sign(sponsorKeypair, sponsoredKeypair);
+    return this.withHorizonRetry(() => this.#server.submitTransaction(transaction), "transaction submission");
+  }
+
   private async readBalanceOrZero(publicKey: string, asset: Asset, options: LedgerExecutionOptions, stepId: string): Promise<string> {
     try {
       return await executeBounded(stepId, options, async () => {
@@ -632,9 +781,49 @@ export class StellarTestnetGateway implements LedgerGateway {
     }
   }
 
+  /**
+   * Reads one bounded page of a Testnet account's resting offers from Horizon,
+   * optionally restricted to a single selling/buying asset pair. Retries and
+   * sanitization follow the shared Horizon retry path.
+   */
+  private async loadOfferRecords(publicKey: string, selling?: Asset, buying?: Asset): Promise<Record<string, unknown>[]> {
+    return this.withHorizonRetry(async () => {
+      let builder = this.#server.offers().forAccount(publicKey);
+      if (selling) builder = builder.selling(selling);
+      if (buying) builder = builder.buying(buying);
+      const page = await builder.limit(200).call() as unknown as { records?: unknown[] };
+      return (page.records ?? []).filter(isRecord);
+    }, "offer lookup");
+  }
+
+  /**
+   * Learns the Horizon-assigned offer ID for a freshly created resting offer.
+   * Horizon indexes offers asynchronously, so the lookup is retried for a
+   * bounded number of attempts with short delays before failing sanitized.
+   */
+  private async captureCreatedOfferId(stepId: string, publicKey: string, selling: Asset, buying: Asset, amount: string, price: string): Promise<string> {
+    const sleepFn = this.#options.sleep ?? signalSleep;
+    for (let attempt = 1; attempt <= OFFER_INDEX_WAIT.attempts; attempt += 1) {
+      const offers = await this.loadOfferRecords(publicKey, selling, buying);
+      const match = offers.find((record) =>
+        canonicalDecimal(offerField(record, "amount") ?? "") === canonicalDecimal(amount)
+        && canonicalDecimal(offerPriceDecimal(record) ?? "") === canonicalDecimal(price));
+      const id = match !== undefined ? offerField(match, "id") : undefined;
+      if (id !== undefined) return id;
+      if (attempt < OFFER_INDEX_WAIT.attempts) await sleepFn(OFFER_INDEX_WAIT.delayMs);
+    }
+    throw new SafeRunError({
+      code: "OFFER_NOT_OBSERVED",
+      message: `Step ${stepId} placed an offer that Horizon has not reported yet. This may be a temporary Testnet indexing delay. Try again.`,
+      category: "network",
+      retryable: true,
+      failedStepId: stepId,
+    });
+  }
+
   private async withHorizonRetry<T>(
     operation: () => Promise<T>,
-    request: "transaction submission" | "account loading" | "transaction lookup",
+    request: "transaction submission" | "account loading" | "transaction lookup" | "offer lookup",
   ): Promise<T> {
     const config = {
       maxRetries: Math.max(0, this.#options.horizonRetry?.maxRetries ?? DEFAULT_HORIZON_RETRY_CONFIG.maxRetries),
@@ -644,11 +833,21 @@ export class StellarTestnetGateway implements LedgerGateway {
       random: this.#options.horizonRetry?.random ?? Math.random,
     };
     const sleepFn = this.#options.sleep ?? signalSleep;
+
+    // Issue #4: per-request deadline. 0 means disabled.
+    const requestTimeoutMs =
+      this.#options.requestTimeoutMs !== undefined
+        ? this.#options.requestTimeoutMs
+        : DEFAULT_REQUEST_TIMEOUT_MS;
+
     let retries = 0;
 
     while (true) {
       try {
-        const result = await operation();
+        // Wrap each individual attempt with a bounded deadline so a stalled
+        // Horizon connection does not block indefinitely. The AbortController
+        // is scoped to this single attempt — it does not cancel the outer run.
+        const result = await withRequestTimeout(operation, requestTimeoutMs, request);
         // Issue #224: if we retried at least once and eventually succeeded, count it.
         if (retries > 0) this.#retryCounters.horizonSucceeded += 1;
         return result;
@@ -678,6 +877,45 @@ export class StellarTestnetGateway implements LedgerGateway {
   }
 }
 
+/**
+ * Issue #4: wrap a single Horizon request with a bounded per-request timeout.
+ * Uses AbortController so the underlying fetch/SDK call is cancelled on
+ * expiry, distinguishable from a full run-level timeout.
+ *
+ * When `timeoutMs` is 0 the operation runs without a deadline (useful in tests
+ * that inject a fake sleep and want full control over timing).
+ */
+async function withRequestTimeout<T>(
+  operation: () => Promise<T>,
+  timeoutMs: number,
+  request: string,
+): Promise<T> {
+  if (timeoutMs <= 0) return operation();
+
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      // Produce an error that isTimeoutError() recognises.
+      const err = Object.assign(new Error(`${request} timed out after ${timeoutMs}ms`), {
+        name: "TimeoutError",
+      });
+      reject(err);
+    }, timeoutMs);
+    // Don't prevent the process from exiting while waiting.
+    if (timer.unref) timer.unref();
+  });
+
+  try {
+    return await Promise.race([operation(), timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    // Abort the in-flight request if the operation won the race (clean up).
+    controller.abort();
+  }
+}
+
 async function executeBounded<T>(stepId: string, options: LedgerExecutionOptions, action: (signal: AbortSignal) => Promise<T>): Promise<T> {
   if (options.signal?.aborted) throw new SafeRunError({ code: "RUN_TIMEOUT", message: "The run was cancelled after reaching its execution limit.", category: "timeout", retryable: true, failedStepId: stepId });
   const controller = new AbortController();
@@ -694,6 +932,12 @@ function withTiming(result: StepResult, startedAt: string, startMark: number, cl
   return { ...result, startedAt, completedAt, durationMs };
 }
 function recordAssertion(assertions: AssertionResult[], result: AssertionResult, options: LedgerExecutionOptions): void { assertions.push(result); options.onAssertion?.(structuredClone(result)); }
+function withAssertionSubject(result: AssertionResult, definition: ScenarioAssertion): AssertionResult {
+  if ("account" in definition && "asset" in definition) return { ...result, subject: { account: definition.account, asset: definition.asset } };
+  if ("account" in definition) return { ...result, subject: { account: definition.account } };
+  if ("step" in definition) return { ...result, subject: { step: definition.step } };
+  return result;
+}
 function basicStep(id: string, type: string, message: string): StepResult { return { id, type, status: "passed", message }; }
 function transactionStep(id: string, type: string, response: Horizon.HorizonApi.SubmitTransactionResponse): StepResult {
   const responseRecord = response as unknown as Record<string, unknown>;
@@ -768,6 +1012,27 @@ function extractStellarResultCodes(error: unknown): { transactionCode: string; o
 function required<K, V>(map: Map<K, V>, key: K): V { const value = map.get(key); if (value === undefined) throw new Error(`Validated reference was unavailable: ${String(key)}`); return value; }
 function balanceKey(account: string, asset: string): string { return `${account}\u0000${asset}`; }
 function failureCode(transaction?: string, operations?: string[]): string { return `${transaction ?? "no_transaction_code"}/${operations?.join(",") || "no_operation_code"}`; }
+
+/** Bounded Horizon indexing wait applied when learning a newly created offer's ID. */
+const OFFER_INDEX_WAIT = { attempts: 6, delayMs: 500 } as const;
+
+/** Reads a scalar offer field as a decimal string when Horizon reports one. */
+function offerField(record: Record<string, unknown>, field: "id" | "amount" | "price"): string | undefined {
+  const value = record[field];
+  if (typeof value === "string") return value;
+  return typeof value === "number" ? String(value) : undefined;
+}
+
+/** Offer price as a decimal string, falling back to the reported rational price. */
+function offerPriceDecimal(record: Record<string, unknown>): string | undefined {
+  const price = offerField(record, "price");
+  if (price !== undefined) return price;
+  const ratio = isRecord(record.price_r) ? record.price_r : undefined;
+  const numerator = typeof ratio?.n === "number" ? ratio.n : undefined;
+  const denominator = typeof ratio?.d === "number" ? ratio.d : undefined;
+  if (numerator === undefined || denominator === undefined || denominator <= 0) return undefined;
+  return stroopsToDecimal((BigInt(numerator) * 10_000_000n) / BigInt(denominator));
+}
 function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === "object" && value !== null; }
 function safeCode(value: unknown): string | undefined { return typeof value === "string" && /^[a-z0-9_]{1,64}$/.test(value) ? value : undefined; }
 function isNotFound(error: unknown): boolean { return isRecord(error) && isRecord(error.response) && error.response.status === 404; }

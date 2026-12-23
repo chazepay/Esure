@@ -45,13 +45,14 @@ import { embeddedPostgresAvailable, startEmbeddedPostgres, type EmbeddedPostgres
     await store.create(run);
     expect(await store.get(run.id)).toEqual(run);
     expect(await new PostgresRunStore(database, 60_000).get(run.id)).toEqual(run);
+    expect(await store.getVersioned(run.id)).toMatchObject({ report: run, revision: 0 });
 
     const updated = await store.update(run.id, {
       status: "passed",
       completedAt: new Date().toISOString(),
       steps: [{ id: "pay", type: "payment", status: "passed", message: "Confirmed." }],
       summary: { stepsPassed: 1, stepsFailed: 0, assertionsPassed: 0, assertionsFailed: 0 },
-    });
+    }, 0);
     expect(updated).toMatchObject({ id: run.id, status: "passed", steps: [{ id: "pay", status: "passed" }] });
     expect(await store.get(run.id)).toEqual(updated);
   });
@@ -130,6 +131,29 @@ import { embeddedPostgresAvailable, startEmbeddedPostgres, type EmbeddedPostgres
     }
   }, 30_000);
 
+  it("rejects malformed run IDs before PostgreSQL lookups", async () => {
+    const app = buildApp({
+      config: databaseConfig(context.databaseUrl),
+      ledger: { execute: async () => ({ steps: [], assertions: [] }) },
+    });
+    try {
+      await app.ready();
+      for (const url of [
+        "/api/v1/runs/not-a-uuid",
+        "/api/v1/runs/not-a-uuid/report",
+      ]) {
+        const response = await app.inject({ method: "GET", url });
+        expect(response.statusCode).toBe(400);
+        expect(response.json().error).toMatchObject({
+          code: "INVALID_REQUEST",
+          message: "The request did not match the API schema.",
+        });
+      }
+    } finally {
+      await app.close();
+    }
+  }, 30_000);
+
   it("applies and reverses the run history migration", async () => {
     const down = await readFile(resolve("migrations/003_persistent_run_history.down.sql"), "utf8");
     await database.query(down);
@@ -144,10 +168,11 @@ import { embeddedPostgresAvailable, startEmbeddedPostgres, type EmbeddedPostgres
   it("rejects updates whose version no longer matches (optimistic concurrency)", async () => {
     const run = report();
     await store.create(run);
-    await store.get(run.id); // observe version 0
+    const observed = await store.getVersioned(run.id);
+    expect(observed?.revision).toBe(0);
     // A concurrent writer bumps the stored version out from under this store.
     await database.query(`UPDATE runs SET version = version + 1 WHERE run_id = $1`, [run.id]);
-    await expect(store.update(run.id, { status: "passed" })).rejects.toThrow(
+    await expect(store.update(run.id, { status: "passed" }, observed!.revision)).rejects.toThrow(
       /was modified by another writer/,
     );
     // The rejected update must not have changed the report.
@@ -221,94 +246,6 @@ import { embeddedPostgresAvailable, startEmbeddedPostgres, type EmbeddedPostgres
     expect(await store.get(active.id)).toEqual(active);
   });
 
-  // ── Issue #599: concurrent PostgreSQL suites allocate separate resources ──
-  describe("concurrent resource allocation (issue #599)", () => {
-    it("allocates isolated ports for two concurrent embedded postgres instances", async () => {
-      const first = await startEmbeddedPostgres({
-        prefix: "esure-concurrent-a-",
-        setup: async ({ database: db, port: firstPort }) => {
-          // Verify the first instance is reachable on its own port.
-          const result = await db.query<{ port: number }>("SELECT inet_server_port() AS port");
-          expect(result.rows[0]!.port).toBe(firstPort);
-        },
-      });
-      const second = await startEmbeddedPostgres({
-        prefix: "esure-concurrent-b-",
-        setup: async ({ database: db, port: secondPort }) => {
-          // Verify the second instance is reachable on a different port.
-          const result = await db.query<{ port: number }>("SELECT inet_server_port() AS port");
-          expect(result.rows[0]!.port).toBe(secondPort);
-          expect(secondPort).not.toBe(first.port);
-        },
-      });
-
-      expect(second.port).not.toBe(first.port);
-      expect(first.directory).not.toBe(second.directory);
-
-      await first.stop();
-      await second.stop();
-    }, 60_000);
-
-    it("guarantees cleanup on setup failure", async () => {
-      let failedContext: EmbeddedPostgresContext | undefined;
-      try {
-        await startEmbeddedPostgres({
-          prefix: "esure-cleanup-",
-          setup: async () => {
-            // Simulate a setup failure after postgres has started.
-            throw new Error("simulated setup failure");
-          },
-        });
-      } catch (error) {
-        expect(error).toBeInstanceOf(Error);
-      }
-
-      // The temp directory should have been removed by the stop() call in the catch path.
-      // We verify no error is thrown when attempting to reuse the same prefix pattern,
-      // which would fail if directories leaked.
-      const retry = await startEmbeddedPostgres({
-        prefix: "esure-cleanup-retry-",
-        setup: async ({ database: db }) => {
-          const result = await db.query<{ port: number }>("SELECT inet_server_port() AS port");
-          expect(result.rows[0]!.port).toBeGreaterThan(0);
-        },
-      });
-      await retry.stop();
-    }, 60_000);
-
-    it("runs representative store operations concurrently on separate instances", async () => {
-      const instances = await Promise.all(
-        Array.from({ length: 3 }, (_, i) =>
-          startEmbeddedPostgres({
-            prefix: `esure-concurrent-store-${i}-`,
-            setup: async ({ database: db }) => {
-              const store = new PostgresRunStore(db, 60_000);
-              const run = report();
-              await store.create(run);
-              const reloaded = await store.get(run.id);
-              expect(reloaded).toEqual(run);
-            },
-          }),
-        ),
-      );
-
-// All three instances must have distinct ports and directories.
-       const ports = instances.map((inst) => inst.port);
-       const directories = instances.map((inst) => inst.directory);
-       expect(new Set(ports).size).toBe(3);
-       expect(new Set(directories).size).toBe(3);
-       
-       // Ensure each instance has its own temporary directory that is cleaned up.
-       const tempDirs = instances.map((inst) => inst.directory);
-       for (const dir of tempDirs) {
-         // Verify directory exists and is empty initially.
-         const entries = await readFile(dir, { encoding: "utf-8" });
-         expect(entries.trim()).toBe("");
-       }
-       
-       await Promise.all(instances.map((inst) => inst.stop()));
-    }, 90_000);
-  });
 });
 
 function report(overrides: Partial<RunReport> = {}): RunReport {

@@ -1,0 +1,67 @@
+schemaVersion: 1
+id: sponsored-trustline-reserve
+version: 1
+name: Sponsored trustline reserve
+description: >
+  Demonstrate CAP-0033 sponsored reserves on Testnet.
+  The sponsor opens a beginSponsoringFutureReserves block and the
+  sponsored account closes it with endSponsoringFutureReserves.
+  Both operations are submitted in the same transaction (the gateway
+  co-signs with both keypairs), so the sponsor pays the base reserve
+  for any entries the sponsored account creates in that transaction.
+  After the sponsorship block is confirmed the sponsored account creates
+  a trustline for the issued asset and receives a payment.
+network: testnet
+accounts:
+  - id: sponsor
+    generate: true
+    fund: true
+  - id: sponsored
+    generate: true
+    fund: true
+  - id: issuer
+    generate: true
+    fund: true
+assets:
+  - id: xlm
+    type: native
+  - id: test-asset
+    type: issued
+    code: TEST
+    issuer: issuer
+steps:
+  - id: open-sponsorship
+    type: beginSponsoring
+    sponsor: sponsor
+    sponsored: sponsored
+  - id: close-sponsorship
+    type: endSponsoring
+    sponsored: sponsored
+    beginStep: open-sponsorship
+  - id: sponsored-creates-trustline
+    type: changeTrust
+    account: sponsored
+    asset: test-asset
+    limit: "1000"
+  - id: issuer-funds-sponsored
+    type: payment
+    from: issuer
+    to: sponsored
+    asset: test-asset
+    amount: "10"
+assertions:
+  - type: stepSucceeded
+    step: open-sponsorship
+  - type: stepSucceeded
+    step: close-sponsorship
+  - type: stepSucceeded
+    step: sponsored-creates-trustline
+  - type: stepSucceeded
+    step: issuer-funds-sponsored
+  - type: trustlineExists
+    account: sponsored
+    asset: test-asset
+  - type: balanceEquals
+    account: sponsored
+    asset: test-asset
+    amount: "10"

@@ -31,36 +31,34 @@ describe("InMemoryRunStore resource bounds", () => {
 
 // issue #218 — explicit revision tokens
 describe("InMemoryRunStore — explicit revision tokens (issue #218)", () => {
-  it("update accepts and ignores an explicit expectedVersion (InMemory has no version column)", () => {
+  it("rejects stale revisions from interleaved readers", () => {
     const store = new InMemoryRunStore();
     store.create(run("r1", "running"));
-    const updated = store.update("r1", { status: "passed", completedAt: new Date().toISOString() }, 999);
-    // InMemory store ignores the version; it always succeeds for existing runs
+    const readerA = store.getVersioned("r1")!;
+    const readerB = store.getVersioned("r1")!;
+
+    const updated = store.update("r1", { status: "passed", completedAt: new Date().toISOString() }, readerA.revision);
     expect(updated.status).toBe("passed");
+    expect(() => store.update("r1", { status: "failed" }, readerB.revision)).toThrow(OptimisticConcurrencyError);
+    expect(store.getVersioned("r1")?.revision).toBe(1);
   });
 
-  it("two interleaved updates on the same store instance both apply", () => {
+  it("accepts sequential updates with their returned revision", () => {
     const store = new InMemoryRunStore();
     store.create(run("r2", "running"));
 
-    // Reader A observes the initial run and plans an update with its version.
-    // Reader B also reads and plans an update. InMemory store applies both
-    // last-write-wins (no version guard), so this tests no cross-contamination.
-    const updatedA = store.update("r2", { status: "passed", completedAt: new Date().toISOString() }, 0);
+    const updatedA = store.update("r2", { status: "passed" }, store.getVersioned("r2")!.revision);
     expect(updatedA.status).toBe("passed");
 
-    // A second update on the same run (simulating B arriving after A).
-    // In the InMemory implementation this is a last-write-wins update.
-    const updatedB = store.update("r2", { status: "failed" }, 1);
+    const current = store.getVersioned("r2")!;
+    const updatedB = store.update("r2", { status: "failed" }, current.revision);
     expect(updatedB.status).toBe("failed");
-
-    // Final state reflects B's write.
-    expect(store.get("r2")?.status).toBe("failed");
+    expect(store.getVersioned("r2")?.revision).toBe(2);
   });
 
   it("throws when updating a run that does not exist", () => {
     const store = new InMemoryRunStore();
-    expect(() => store.update("missing", { status: "passed" })).toThrow("does not exist");
+    expect(() => store.update("missing", { status: "passed" }, 0)).toThrow("does not exist");
   });
 });
 

@@ -43,4 +43,10 @@ describe("P2 persistence SQL contract", () => {
     expect(down).toContain("DROP COLUMN steps");
     expect(up).not.toMatch(/secret_seed|signed_xdr|raw_error/i);
   });
+
+  it("provides a down migration rehearsal target and identifies destructive operations", async () => {
+    const down = await readFile("migrations/003_persistent_run_history.down.sql", "utf8");
+    expect(down).toMatch(/\b(DROP|DELETE|TRUNCATE)\b/i);
+    expect(down).not.toContain("-- migrate-execute");
+  });
 });

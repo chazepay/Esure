@@ -20,11 +20,13 @@ export function friendbotTimeoutError(failedStepId: string): SafeRunError {
 }
 
 export function horizonTimeoutError(
-  request: "transaction submission" | "account loading" | "transaction lookup",
+  request: "transaction submission" | "account loading" | "transaction lookup" | "offer lookup",
 ): SafeRunError {
   const service = request === "transaction submission"
     ? "Horizon transaction submission"
-    : request === "transaction lookup" ? "Horizon transaction lookup" : "Horizon account loading";
+    : request === "transaction lookup"
+      ? "Horizon transaction lookup"
+      : request === "offer lookup" ? "Horizon offer lookup" : "Horizon account loading";
   return new SafeRunError({
     code: "HORIZON_UNAVAILABLE",
     message: `${service} timed out. ${TESTNET_RETRY_SUGGESTION}`,
@@ -52,6 +54,14 @@ export class RunDrainingError extends SafeRunError {
     super({ code: "SERVER_DRAINING", message: "The server is shutting down. No new runs are accepted.", category: "capacity", retryable: true });
     this.name = "RunDrainingError";
   }
+}
+
+/**
+ * Only these failures prove no run was admitted. Post-admission failures must
+ * remain attached to the key for replay, even when their reports are retryable.
+ */
+export function isRetrySafeRunStartError(error: unknown): boolean {
+  return error instanceof RunCapacityError || error instanceof RunDrainingError;
 }
 
 export class StepTimeoutError extends SafeRunError {

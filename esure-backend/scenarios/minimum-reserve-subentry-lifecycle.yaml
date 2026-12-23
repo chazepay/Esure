@@ -1,0 +1,23 @@
+schemaVersion: 1
+id: minimum-reserve-subentry-lifecycle
+version: 1
+name: Minimum reserve across trustline and offer lifecycle
+description: Testnet-only checkpoint example. Reserve calculations explicitly assume a 5,000,000 stroop (0.5 XLM) base reserve and no sponsorship; Stellar minimum balance is (2 + subentry count) times base reserve. Horizon subentry counts are captured after each selected step and reserve arithmetic uses integers.
+network: testnet
+accounts:
+  - { id: issuer, generate: true, fund: true }
+  - { id: holder, generate: true, fund: true }
+assets:
+  - { id: xlm, type: native }
+  - { id: test-token, type: issued, code: RESERVE, issuer: issuer }
+steps:
+  - { id: add-trustline, type: changeTrust, account: holder, asset: test-token }
+  - { id: issue-token, type: payment, from: issuer, to: holder, asset: test-token, amount: "2" }
+  - { id: add-offer, type: manageSellOffer, account: holder, sellingAsset: test-token, buyingAsset: xlm, amount: "1", price: "1" }
+  - { id: remove-offer, type: manageSellOffer, account: holder, sellingAsset: test-token, buyingAsset: xlm, amount: "0", price: "1" }
+  - { id: remove-trustline, type: changeTrust, account: holder, asset: test-token, limit: "0" }
+assertions:
+  - { type: minimumReserveAtStep, account: holder, step: add-trustline, baseReserveStroops: "5000000", subentryCount: 1 }
+  - { type: minimumReserveAtStep, account: holder, step: add-offer, baseReserveStroops: "5000000", subentryCount: 2 }
+  - { type: minimumReserveAtStep, account: holder, step: remove-offer, baseReserveStroops: "5000000", subentryCount: 1 }
+  - { type: minimumReserveAtStep, account: holder, step: remove-trustline, baseReserveStroops: "5000000", subentryCount: 0 }

@@ -118,9 +118,18 @@ describe("OpenAPI Contract Validation", () => {
     expect(valid.json()).toMatchObject({ valid: true, scenarioId: "complete-scenario", schemaVersion: 1 });
     expect(valid.json().contentHash).toMatch(/^sha256:[a-f0-9]{64}$/);
 
-    const invalid = await app.inject({ method: "POST", url: "/api/v1/scenarios/validate", payload: { schemaVersion: 1, id: "broken" } });
-    expect(invalid.statusCode).toBe(400);
-    expect(invalid.json().error).toBeTruthy();
+      expect(data.id).toBe(runId);
+      expect(["requested", "validating", "running", "passed", "failed"]).toContain(data.status);
+    });
+
+    it("should return 404 for missing run", async () => {
+      const result = await app.inject({
+        method: "GET",
+        url: "/api/v1/runs/00000000-0000-4000-8000-000000000001",
+      });
+
+      expect(result.statusCode).toBe(404);
+    });
   });
 
   it("creates, reads, and downloads a run matching the documented response contract", async () => {

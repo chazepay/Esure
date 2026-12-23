@@ -98,6 +98,7 @@ describe("RunService", () => {
   it("tracks active runs, capacity and draining rejections, terminal totals, and duration", async () => {
     let resolveExecution!: (result: { steps: StepResult[]; assertions: AssertionResult[] }) => void;
     let now = 1_000;
+    let monotonic = 0;
     const gateway: LedgerGateway = {
       execute: vi.fn(() => new Promise<{ steps: StepResult[]; assertions: AssertionResult[] }>((resolve) => {
         resolveExecution = resolve;
@@ -108,6 +109,8 @@ describe("RunService", () => {
       gateway,
       { maxConcurrentRuns: 1, runTimeoutMs: 60_000, stepTimeoutMs: 500 },
       () => now,
+      undefined,
+      () => monotonic,
     );
 
     await service.start(dummyScenario);
@@ -117,6 +120,7 @@ describe("RunService", () => {
 
     await vi.advanceTimersByTimeAsync(0);
     now = 1_600;
+    monotonic = 600;
     resolveExecution({ steps: [dummyStep], assertions: [dummyAssertion] });
     await vi.runAllTimersAsync();
 
@@ -441,14 +445,12 @@ class FailingRunStore implements RunStore {
     return this.inner.get(id);
   }
 
-  async update(id: string, patch: Partial<RunRecord>): Promise<RunRecord> {
-    // "progress" updates are mid-run flushes that set steps/assertions WITHOUT
-    // setting a terminal status.  Final updates (passed/failed) always include
-    // a status field, so they must not be treated as progress updates even when
-    // they also carry steps/assertions.
-    const isProgress =
-      (patch.steps !== undefined || patch.assertions !== undefined) &&
-      patch.status === undefined;
+  getVersioned(id: string) {
+    return this.inner.getVersioned(id);
+  }
+
+  update(id: string, patch: Partial<RunRecord>, expectedVersion: number): void {
+    const isProgress = patch.steps !== undefined || patch.assertions !== undefined;
     const isFinalSuccess = patch.status === "passed";
     const isFinalFailure = patch.status === "failed";
 
@@ -456,7 +458,7 @@ class FailingRunStore implements RunStore {
     if (this.failAt === "finalSuccess" && isFinalSuccess) throw this.error;
     if (this.failAt === "finalFailure" && isFinalFailure) throw this.error;
 
-    return this.inner.update(id, patch);
+    this.inner.update(id, patch, expectedVersion);
   }
 }
 

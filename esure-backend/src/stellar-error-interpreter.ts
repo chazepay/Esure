@@ -376,6 +376,24 @@ const OPERATION_CODE_INTERPRETATIONS: Record<string, StellarErrorInterpretation>
 };
 
 /**
+ * Maintained list of transaction result codes the interpreter recognises.
+ * Published documentation tables are generated from this list, so adding a
+ * code here requires updating the reference table in esure-docs/API.md.
+ */
+export function listTransactionResultCodes(): string[] {
+  return Object.keys(TRANSACTION_CODE_INTERPRETATIONS).sort();
+}
+
+/**
+ * Maintained list of operation result codes the interpreter recognises.
+ * Published documentation tables are generated from this list, so adding a
+ * code here requires updating the reference table in esure-docs/API.md.
+ */
+export function listOperationResultCodes(): string[] {
+  return Object.keys(OPERATION_CODE_INTERPRETATIONS).sort();
+}
+
+/**
  * Get developer-friendly interpretation for a Stellar transaction result code.
  */
 export function interpretTransactionCode(code: string): StellarErrorInterpretation {

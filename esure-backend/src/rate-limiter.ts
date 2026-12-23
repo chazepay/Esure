@@ -1,3 +1,5 @@
+import { performance } from "node:perf_hooks";
+
 interface RateLimitResult {
   allowed: boolean;
   remaining: number;
@@ -15,7 +17,13 @@ export class FixedWindowRateLimiter {
   constructor(
     private readonly windowMs: number,
     private readonly maxKeys = 10_000,
-    private readonly now: () => number = Date.now,
+    /**
+     * Monotonic clock for window boundaries. Defaults to `performance.now`
+     * (monotonic, immune to wall-clock jumps from NTP/DST/leap seconds).
+     * Wall-clock time must NOT be used here: an attacker who can shift the
+     * system clock could extend or shorten quota windows.
+     */
+    private readonly now: () => number = () => performance.now(),
   ) {}
 
   consume(key: string, limit: number): RateLimitResult {

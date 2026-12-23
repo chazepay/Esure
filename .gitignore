@@ -1,4 +1,60 @@
 .repo-history-backups/
 .claude/
-sbom-artifacts/
+release-artifacts/
+
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+build/
+
+# Environment variables
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# IDE and editors
+.idea/
+*.swp
+*.swo
+*~
+
+# OS generated files
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Testing
+coverage/
+*.lcov
+__snapshots__/
+**/__snapshots__/
+*.snap
+*.snap.new
+test_snapshots/
+**/test_snapshots/
+test-snapshots/
+**/test-snapshots/
+snapshots/
+**/snapshots/
+proptest-regressions/
+
+# Misc
+.cache/
+*.tmp
+*.bak
+*.orig
 

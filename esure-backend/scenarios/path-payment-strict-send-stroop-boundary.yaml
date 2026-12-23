@@ -3,17 +3,12 @@ id: path-payment-strict-send-stroop-boundary
 version: 1
 name: Strict-send destMin one-stroop boundary (accept and reject)
 description: >
-  Exercises the one-stroop acceptance and rejection boundary for a strict-send
-  path payment. A 1:1 XLM/USDC orderbook is set up so that sending exactly one
-  stroop of XLM delivers exactly one stroop of USDC. Two payment steps are
-  executed against the same route:
-    1. send-at-exact-min  — destMin equals the delivered amount (1 stroop).
-       Expected to succeed.
-    2. send-below-min     — destMin is one stroop above the delivered amount.
-       Expected to fail with tx_failed / op_under_destmin.
-  Uses bounded amounts and a single-asset path so the ledger state is fully
-  controlled. All accounts and assets are isolated Testnet-only ephemeral
-  keypairs; no Mainnet or real-value assets are used.
+  Exercises the one-stroop boundary for strict-send path payments across a
+  1:1 XLM/USDC offer. Sending one stroop of XLM delivers exactly one stroop of
+  USDC: a destMin equal to the delivered amount succeeds, while a destMin one
+  stroop higher fails with tx_failed / op_under_dest_min and moves no further
+  issued balance. Accounts and assets are isolated Testnet-only generated
+  values.
 network: testnet
 accounts:
   - id: sender
@@ -106,7 +101,7 @@ assertions:
     step: send-below-min
     transactionCode: tx_failed
     operationCodes:
-      - op_under_destmin
+      - op_under_dest_min
 
   # Recipient's USDC balance after both steps: only the first payment landed.
   # One stroop of USDC was delivered by send-at-exact-min.

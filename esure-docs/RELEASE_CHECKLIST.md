@@ -12,6 +12,29 @@ npm run check
 
 This runs deterministic checks for all three packages (typecheck, test, and build).
 
+## Source archives and provenance
+
+When publishing a GitHub release, the `Release archives` workflow attaches a
+source archive, a SHA-256 checksum sidecar, and a JSON provenance file. To
+generate the same artifacts locally for a tag:
+
+```bash
+npm run test:release-archive
+npm run release:archive -- --ref v0.1.0 --output-dir release-artifacts
+```
+
+Verify the archive bytes with `sha256sum -c <archive>.sha256` on Linux,
+`shasum -a 256 -c <archive>.sha256` on macOS, or compare the sidecar digest
+with `(Get-FileHash <archive> -Algorithm SHA256).Hash.ToLower()` in PowerShell.
+Inspect `<archive>.provenance.json` to check the source ref, commit, Git tree,
+package version, archive digest, and hashes of the backend, CLI, and frontend
+lockfiles. The `commit` should match `git rev-parse <tag>^{commit}` in a trusted
+clone.
+
+These checks detect byte changes and describe the source and lockfile inputs;
+they do not authenticate who produced or published the files. The checksum and
+provenance are not signed attestations or digital signatures.
+
 ---
 
 ## Backend package (`esure-backend`)

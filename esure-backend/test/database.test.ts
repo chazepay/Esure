@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Database, DatabaseUnavailableError } from "../src/database.js";
+import { Database, DatabaseUnavailableError, isPoolSaturated } from "../src/database.js";
 import type { AppConfig } from "../src/config.js";
 
 describe("database outage handling", () => {
@@ -9,6 +9,14 @@ describe("database outage handling", () => {
       await expect(database.readiness()).rejects.toBeInstanceOf(DatabaseUnavailableError);
       await expect(database.readiness()).rejects.toMatchObject({ message: "Database operation unavailable" });
     } finally { await database.close(); }
+  });
+
+  describe("database pool saturation", () => {
+    it("detects waiting and fully occupied pools, then reports recovery", () => {
+      expect(isPoolSaturated(2, 0, 1, 2)).toBe(true);
+      expect(isPoolSaturated(2, 0, 0, 2)).toBe(true);
+      expect(isPoolSaturated(1, 1, 0, 2)).toBe(false);
+    });
   });
 });
 

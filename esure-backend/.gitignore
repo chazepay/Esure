@@ -7,3 +7,47 @@ coverage/
 .DS_Store
 Thumbs.db
 
+# Test snapshots and generated test artifacts (never commit these)
+__snapshots__/
+**/__snapshots__/
+*.snap
+*.snap.new
+test_snapshots/
+**/test_snapshots/
+test-snapshots/
+**/test-snapshots/
+snapshots/
+**/snapshots/
+proptest-regressions/
+
+# IDE and editors
+.idea/
+*.swp
+*.swo
+*~
+
+# OS generated files
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+
+# Runtime data
+pids
+*.pid
+*.seed
+*.pid.lock
+
+# Logs
+logs/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Misc
+.cache/
+*.tmp
+*.bak
+*.orig
+

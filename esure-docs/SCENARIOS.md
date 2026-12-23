@@ -6,7 +6,7 @@ no executable code or credentials and are validated before Testnet access.
 
 ## Bundled Scenarios
 
-ESURE includes 32 bundled scenarios for Testnet integration testing:
+ESURE includes 35 bundled scenarios for Testnet integration testing:
 
 | Scenario ID | Purpose | Expected Result |
 | --- | --- | --- |
@@ -21,13 +21,16 @@ ESURE includes 32 bundled scenarios for Testnet integration testing:
 | `minimum-xlm-payment` | Send minimum viable XLM (1 stroop) | Pass |
 | `missing-trustline` | Attempt issued-asset payment without recipient trustline | Controlled `op_no_trust` failure |
 | `multi-operation-transaction` | Execute trustline + payment atomically in single tx | Pass |
+| `offer-replacement` | Place a resting sell offer, then update it by reusing the same account and offer ID | Pass; exactly one resting offer reports the replacement amount and price |
 | `offer-self-crossing` | Cross a market-maker offer from another account, then attempt to cross the account's own offer | Pass for the cross trade; controlled `tx_failed/op_too_few_offers` self-cross failure with exact balances |
 | `path-payment` | Create EUR/XLM and USDC/EUR offers and send XLM through EUR to deliver USDC | Pass on Testnet |
-| `path-payment-direct` | Convert XLM to USDC across one direct offer with an empty intermediate path | Pass; recipient receives exactly 5 USDC |
+| `path-payment-direct` | Convert XLM to USDC across one direct offer with an empty intermediate path | Pass; recipient receives exactly 5 USDC and the sender spends exactly 5 XLM plus the fee |
 | `path-payment-missing-trustline` | Path payment whose destination lacks the issued-asset trustline | Controlled `tx_failed/op_no_trust` failure; recipient balance unchanged |
+| `path-payment-multi-hop` | Strict-send XLM through EUR and GBP to deliver USDC across three chained offers | Pass; recipient USDC increases by exactly 3 |
 | `path-payment-no-liquidity` | Path payment whose intermediate asset has an unfunded issuer and no offers | Controlled `tx_failed/op_no_issuer` failure; recipient balance unchanged |
 | `path-payment-sendmax-exceeded` | Valid route with a deliberately low strict-receive sendMax | Controlled `tx_failed/op_too_few_offers` failure; recipient and market-maker balances unchanged |
 | `path-payment-strict-send-below-dest-min` | Strict-send a fixed XLM amount whose route output is below destMin | Controlled `tx_failed/op_under_dest_min` failure; recipient and market-maker balances unchanged |
+| `path-payment-strict-send-stroop-boundary` | Strict-send across a 1:1 offer where destMin equals, then exceeds, the one-stroop delivery | Exact-min send passes; one-stroop-higher destMin fails `op_under_dest_min` |
 | `path-payment-trustline-limit-exceeded` | Path conversion delivering more than the destination trustline limit | Controlled `tx_failed/op_line_full` failure; destination balance unchanged |
 | `payment-with-memo` | Send XLM with a text memo and verify it on the confirmed transaction | Pass |
 | `recovery-after-expected-failure` | Continue with later steps after an expected missing-trustline failure | Pass after the expected `op_no_trust` failure |
@@ -105,6 +108,22 @@ most 10 XLM, the market-maker sells USDC for XLM at price 1, and the recipient
 ends with exactly 5 USDC. An empty path is valid Schema v1 input; it means the
 send and destination assets must share one direct offer instead of a hop chain.
 
+The fixture also checks both sides of the conversion in stroops, with no
+floating-point math:
+
+- **Destination receipt.** `balanceChangedBy` asserts that the recipient's USDC
+  line moved by exactly `+5`. For a strict-receive payment that is
+  `destAmount`, which Stellar delivers exactly or not at all.
+- **Source spend.** `feeAwareNativeBalanceDelta` asserts that the sender's XLM
+  moved by exactly `amount - fee_charged`. Here `amount` is `-5`, the XLM that
+  the single price-1 offer consumed, and `fee_charged` is the fee from the
+  `pay-usdc-direct` result, recorded on that step. `sendMax` (10 XLM) is only a
+  cap; it is never the expected spend.
+
+The sender signs nothing except the path payment, so its whole native delta
+belongs to that one step. A sender that is charged one stroop more, or a run
+that ignores the fee, fails the assertion.
+
 `path-payment-sendmax-exceeded` keeps the same bounded route that
 `path-payment` uses successfully, then lowers the strict-receive `sendMax` to
 1 XLM while asking for 5 USDC. Because no combination of the scenario's offers
@@ -121,6 +140,18 @@ the market-maker keeps exactly 100 EUR and 100 USDC, showing that a
 minimum-receive violation rejects the whole operation rather than delivering a
 partial amount.
 
+`path-payment-multi-hop` chains three market-making sell offers across two
+market-maker accounts (EUR for XLM, GBP for EUR, USDC for GBP) and sends a
+fixed 3 XLM strict-send through the two-element path `[eur, gbp]`. At the
+scenario's own 1:1 rates the recipient receives exactly 3 test-issued USDC,
+and the fixture asserts that balance delta plus the confirmed transaction.
+
+`path-payment-strict-send-stroop-boundary` uses a single 1:1 offer at the
+smallest representable amount. Sending exactly one stroop of XLM delivers one
+stroop of USDC, so a `destMin` equal to that delivery succeeds while a
+`destMin` one stroop higher is rejected with `tx_failed` / `op_under_dest_min`;
+only the successful delivery changes the recipient's issued balance.
+
 `offer-self-crossing` first crosses a market-maker's EUR-for-XLM sell offer
 from a different sender account, then submits a path payment sourced from the
 offer owner itself. Stellar never lets an account trade against its own offers,
@@ -129,6 +160,18 @@ though matching liquidity exists. The fixture asserts the failure code, the
 successful cross trade (market-maker EUR drops from 100 to exactly 45 and gains
 5 XLM, recipient holds exactly 5 EUR), and that the run continues past the
 expected failure.
+
+`offer-replacement` exercises Stellar's offer-update semantics on one account.
+The maker first places a single EUR-for-XLM sell offer (100 EUR at price 1);
+the second `manageSellOffer` step names the first step through
+`replaceOfferStep`, so the runner submits the update against the same account
+and the same resting offer ID instead of letting Stellar create a second
+offer. Stellar replaces the offer in place: the resting offer now sells 40 EUR
+at price 2.5, the maker keeps exactly 60 EUR spendable (100 issued minus the
+40 locked in the offer), and `offerCountEquals` proves the account still holds
+exactly one resting offer for that asset pair. The issued asset comes from the
+scenario's generated Testnet issuer; no external order book or real-value
+asset participates.
 
 `authorized-trustline-clawback` exercises bounded issuer controls. A
 generated issuer sets the account-level `AUTH_REQUIRED` and
@@ -204,7 +247,10 @@ assertions:
 - `payment`: `id`, `from`, `to`, `asset`, positive decimal `amount`, and optional
   `memo` text. The memo is attached to the transaction containing this payment.
 - `manageSellOffer`: `id`, `account`, `sellingAsset`, `buyingAsset`, positive
-  `amount`, and positive `price`.
+  `amount`, and positive `price`. Optional `replaceOfferStep` names an earlier
+  `manageSellOffer` step on the same account with the same selling and buying
+  assets; the runner reuses that step's resting offer ID so Stellar replaces
+  the offer's amount and price instead of creating a duplicate resting offer.
 - `pathPaymentStrictReceive`: `id`, `from`, `to`, `sendAsset`, `sendMax`,
   `destAsset`, `destAmount`, and up to five intermediate `path` asset IDs.
 - `pathPaymentStrictSend`: `id`, `from`, `to`, `sendAsset`, `sendAmount`,
@@ -245,6 +291,14 @@ signed 64-bit stroop range.
 - `trustlineAuthorized(account, asset, authorized)`; reads the authorization
   state Horizon reports for the trustline and compares it to the expected
   boolean. A missing trustline fails the assertion with `actual: null`.
+- `offerMatches(step, amount, price)`; reads the resting offer that the
+  referenced `manageSellOffer` step placed or replaced from Horizon and
+  compares its amount and price exactly using canonical decimals. A missing
+  resting offer fails the assertion with `actual: null`.
+- `offerCountEquals(account, count)`; counts the account's resting offers,
+  optionally restricted to a single `sellingAsset`/`buyingAsset` pair declared
+  together. A replacement that left a duplicate resting offer therefore fails
+  the assertion.
 
 Reports include explicit `expected` and `actual` values for every assertion,
 plus `scenarioVersion`, `scenarioSchemaVersion`, and a canonical SHA-256

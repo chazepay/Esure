@@ -67,7 +67,9 @@ export const runReportSchemaV1 = {
             enum: [
               "transactionMemoEquals", "balanceEquals", "balanceChangedBy", "stepSucceeded",
               "transactionConfirmed", "stepFailedWith", "trustlineExists", "trustlineMissing",
+              "trustlineLimitEquals", "accountExists", "accountMissing", "feeAwareNativeBalanceDelta", "minimumReserveAtStep",
               "trustlineLimitEquals", "trustlineAuthorized", "accountExists", "accountMissing", "feeAwareNativeBalanceDelta",
+              "offerMatches", "offerCountEquals",
             ],
           },
           status: { enum: ["passed", "failed"] },
